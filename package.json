@@ -1,0 +1,34 @@
+{
+  "name": "pagepass",
+  "version": "0.1.0",
+  "description": "Review every page of a running web app, leave comments on real elements, and hand them to Claude Code or Codex.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "pagepass": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "node build.mjs && node dist/cli.js"
+  },
+  "dependencies": {
+    "next-list": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "preact": "^11.3.0",
+    "typescript": "^7.1.2",
+    "vitest": "^4.1.12"
+  }
+}
