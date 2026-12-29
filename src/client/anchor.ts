@@ -21,6 +21,9 @@ export function selectorFor(el: Element): string {
   return parts.join(' > ');
 }
 
+// React and Next.js wrappers that sit around every page; naming them would not help find the code.
+const FRAMEWORK = /^(Fragment|Suspense|Root|ServerRoot|Head|HotReload|AppRouter|SegmentViewNode|RenderFromTemplateContext|Client(Page|Segment)Root|.*(Provider|Boundary|Router|Handler|Context|Announcer|Overlay|Indicator))$/;
+
 /** Names of the React components that rendered this element, innermost first. Development builds only. */
 function reactComponents(el: Element): string[] {
   const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
@@ -29,7 +32,7 @@ function reactComponents(el: Element): string[] {
   for (let i = 0; f && i < 60 && out.length < 4; i++, f = f.return) {
     const t = f.type;
     const name = typeof t === 'function' ? t.displayName || t.name : t?.displayName || t?.render?.name;
-    if (name && /^[A-Z]/.test(name) && !/^(Fragment|Suspense|ErrorBoundary|.*Provider|.*Boundary|.*Router|Outer?LayoutRouter|RenderFromTemplateContext|ScrollAndFocusHandler|.*Context)$/.test(name) && out[out.length - 1] !== name) out.push(name);
+    if (name && /^[A-Z]/.test(name) && !FRAMEWORK.test(name) && out[out.length - 1] !== name) out.push(name);
   }
   return out;
 }
@@ -53,13 +56,15 @@ export function describe(el: Element): Anchor {
 const sameText = (el: Element, a: Anchor) => !a.text || clip((el as HTMLElement).innerText ?? el.textContent) === a.text;
 
 /**
- * Find the element a comment was left on. It will not guess: if the selector now points at different
+ * Find the element a comment was left on. For an open comment it will not guess: if the selector now points at different
  * text and no single element with the original tag and text exists, the comment is shown as detached.
  */
-export function locate(a: Anchor): Element | null {
+export function locate(a: Anchor, changed = false): Element | null {
   let el: Element | null = null;
   try { el = document.querySelector(a.selector); } catch { /* selector no longer valid */ }
   if (el && !el.closest('pagepass-root') && sameText(el, a)) return el;
+  // After a fix the text is expected to differ, so the same kind of element in the same place is accepted.
+  if (changed && el && !el.closest('pagepass-root') && el.tagName.toLowerCase() === a.tag) return el;
   if (!a.text) return null;
   const hits = [...document.querySelectorAll(a.tag)].filter((e) => !e.closest('pagepass-root') && sameText(e, a));
   return hits.length === 1 ? hits[0] : null;

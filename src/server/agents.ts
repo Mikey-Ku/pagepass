@@ -39,7 +39,7 @@ Rules:
 - Make only the changes requested above. Find the component by the element text and component names before editing.
 - If a change touches a shared component, say which other pages it may affect.
 - Do not commit, push, stash, reset, or change branches. Leave the edits in the working tree.
-- Do not install packages or run long commands. The dev server is already running and hot reloads.
+- Read and edit files only. Do not run shell commands or install packages. The dev server is already running and hot reloads.
 - If a request is unclear or conflicts with another, do not guess. End your reply with one line starting with "QUESTION:".
 - Finish with a short summary: what you changed for each comment id, and anything you could not do.`);
   return L.join('\n');
@@ -47,8 +47,10 @@ Rules:
 
 function argsFor(agent: AgentName, prompt: string, resume?: string): string[] {
   if (agent === 'claude') {
-    // acceptEdits lets the agent edit files; anything else that needs a permission prompt is refused in print mode.
-    return ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', ...(resume ? ['--resume', resume] : [])];
+    // acceptEdits lets the agent edit files. The shell is turned off: a review fix needs to read and edit
+    // files, a shell command can wait on a permission prompt nobody can see, and without a shell the agent
+    // cannot commit, push or install anything.
+    return ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--disallowedTools', 'Bash', ...(resume ? ['--resume', resume] : [])];
   }
   return resume ? ['exec', 'resume', resume, '--json', '--full-auto', prompt] : ['exec', '--json', '--full-auto', prompt];
 }
@@ -81,7 +83,12 @@ export function parseLine(agent: AgentName, line: string): { entries: LogEntry[]
 export function run(o: { agent: AgentName; cwd: string; prompt: string; resume?: string; onLog: (e: LogEntry) => void; onSession?: (id: string) => void }): { child: ChildProcess; done: Promise<RunResult> } {
   const child = spawn(o.agent, argsFor(o.agent, o.prompt, o.resume), { cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   let buf = '', final = '', session: string | undefined, failed = false, err = '';
+  // An agent that goes quiet is usually waiting on something it cannot ask for. Say so once, in the feed.
+  let quiet: NodeJS.Timeout | undefined;
+  const watch = () => { clearTimeout(quiet); quiet = setTimeout(() => o.onLog({ kind: 'error', text: 'No output for 4 minutes. Cancel and run it again if it stays quiet.' }), 240_000); };
+  watch();
   const feed = (line: string) => {
+    watch();
     const r = parseLine(o.agent, line);
     if (r.session && r.session !== session) { session = r.session; o.onSession?.(session); }
     if (r.final !== undefined) final = r.final;
@@ -91,8 +98,9 @@ export function run(o: { agent: AgentName; cwd: string; prompt: string; resume?:
   child.stdout!.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { feed(buf.slice(0, i)); buf = buf.slice(i + 1); } });
   child.stderr!.on('data', (d) => { err += d; });
   const done = new Promise<RunResult>((res) => {
-    child.on('error', (e) => res({ ok: false, summary: `Could not start ${o.agent}: ${e.message}` }));
+    child.on('error', (e) => { clearTimeout(quiet); res({ ok: false, summary: `Could not start ${o.agent}: ${e.message}` }); });
     child.on('close', (code, signal) => {
+      clearTimeout(quiet);
       if (buf.trim()) feed(buf);
       if (signal) return res({ ok: false, cancelled: true, summary: 'Cancelled.', agentSession: session });
       const ok = code === 0 && !failed;

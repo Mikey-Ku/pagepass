@@ -1,0 +1,8 @@
+{
+  "name": "pagepass-demo",
+  "private": true,
+  "description": "A small Next.js app to try pagepass on.",
+  "scripts": { "dev": "next dev -p 3100" },
+  "dependencies": { "next": "^16.0.0", "react": "^19.0.0", "react-dom": "^19.0.0" },
+  "devDependencies": { "@types/node": "^22.0.0", "@types/react": "^19.0.0", "typescript": "^5.6.0" }
+}

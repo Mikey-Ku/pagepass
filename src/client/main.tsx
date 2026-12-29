@@ -1,15 +1,20 @@
-import { render } from 'preact';
+import { render, type ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { CATEGORIES, matchRoute, type AgentName, type Anchor, type Category, type Comment, type Coverage, type PageStatus, type PageView, type Session, type Task } from '../shared';
+import { CATEGORIES, matchRoute, sizeOf, type AgentName, type Anchor, type Category, type Comment, type Coverage, type PageStatus, type PageView, type Session, type Size, type Task } from '../shared';
 import { describe, locate } from './anchor';
-import { CSS_TEXT } from './styles';
+import { Icon, Ring } from './icons';
+import { capture } from './shots';
+import { CSS_TEXT, FONT_FACES } from './styles';
 
 interface View {
-  project: { name?: string; root: string; target: string; branch: string | null; scanError?: string };
+  project: { name?: string; root: string; target: string; branch: string | null; scanError?: string; shots: boolean };
   me: string; agents: Record<AgentName, boolean>; session: Session | null;
   pages: PageView[]; coverage: Coverage; comments: Comment[]; tasks: Task[];
 }
 interface LogEntry { kind: string; text: string }
+interface Draft { anchor: Anchor; x: number; y: number; selectedText?: string; shot: Promise<string | null> | null }
+type Act = (p: Promise<View>) => Promise<void>;
+type Tab = 'page' | 'all' | 'agents';
 
 const API = '/__pagepass/api';
 const post = (path: string, body: unknown) =>
@@ -23,8 +28,15 @@ const saved = (k: string, d: boolean) => { try { const v = localStorage.getItem(
 const save = (k: string, v: boolean) => { try { localStorage.setItem('pagepass:' + k, v ? '1' : '0'); } catch { /* storage blocked: the panel just opens in its default state */ } };
 
 const STATUS_LABEL: Record<string, string> = { unreviewed: 'Not reviewed', reviewed: 'Reviewed', approved: 'Approved', changes: 'Changes requested', blocked: 'Blocked', out_of_scope: 'Out of scope' };
+const COMMENT_LABEL: Record<string, string> = { open: 'open', queued: 'with agent', implemented: 'check the fix', verified: 'verified', reopened: 'reopened', rejected: 'dropped', deferred: 'later' };
+const TASK_LABEL: Record<string, string> = { queued: 'queued', running: 'working', needs_reply: 'has a question', done: 'done, check it', failed: 'failed', cancelled: 'cancelled' };
 const AGENT_LABEL: Record<AgentName, string> = { claude: 'Claude Code', codex: 'Codex' };
+const SIZE_LABEL: Record<Size, string> = { desktop: 'desktop width', phone: 'phone width' };
+const WAITING = ['open', 'reopened', 'queued', 'implemented'];
+const focusOnce = (el: HTMLElement | null) => { if (el && !el.dataset.focused) { el.dataset.focused = '1'; el.focus(); } };
 const typing = (e: Event) => e.composedPath().some((n) => n instanceof HTMLElement && (n.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)));
+const dotOf = (p: PageView | null) => (!p ? 'unreviewed' : p.stale ? 'stale' : p.missing.length ? 'partial' : p.status);
+const stateOf = (p: PageView | null) => (!p ? STATUS_LABEL.unreviewed : p.stale ? 'Changed since it was reviewed' : p.missing.length ? `${STATUS_LABEL[p.status]}, not yet at ${p.missing.map((s) => SIZE_LABEL[s]).join(' or ')}` : STATUS_LABEL[p.status]);
 
 /** Follows client-side navigation, which never reloads this script. */
 function usePath() {
@@ -36,24 +48,39 @@ function usePath() {
   return path;
 }
 
-function App({ host }: { host: HTMLElement }) {
+/** Close a popover on a click outside it or on Escape. */
+function useDismiss(open: boolean, close: () => void, ref: { current: HTMLElement | null }) {
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: Event) => { if (ref.current && !e.composedPath().includes(ref.current)) close(); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    addEventListener('pointerdown', down, true); addEventListener('keydown', key, true);
+    return () => { removeEventListener('pointerdown', down, true); removeEventListener('keydown', key, true); };
+  }, [open]);
+}
+
+function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
   const [view, setView] = useState<View | null>(null);
   const [left, setLeft] = useState(() => saved('left', true));
   const [right, setRight] = useState(() => saved('right', false));
-  const [tab, setTab] = useState<'comments' | 'agents'>('comments');
+  const [tab, setTab] = useState<Tab>('page');
   const [commenting, setCommenting] = useState(false);
   const [hover, setHover] = useState<Element | null>(null);
-  const [draft, setDraft] = useState<{ anchor: Anchor | null; x: number; y: number; selectedText?: string } | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [toast, setToast] = useState('');
   const [logs, setLogs] = useState<Record<string, LogEntry[]>>({});
+  const [flash, setFlash] = useState<string | null>(null);
+  const [zoom, setZoom] = useState<Comment | null>(null);
+  const [width, setWidth] = useState(innerWidth);
   const [, tick] = useState(0);
+  const tried = useRef(new Set<string>());
   const path = usePath();
 
-  const say = (m: string) => { setToast(m); setTimeout(() => setToast((t) => (t === m ? '' : t)), 3200); };
-  const act = (p: Promise<View>) => p.then(setView).catch((e) => say(e.message));
+  const say = (m: string) => { setToast(m); setTimeout(() => setToast((t) => (t === m ? '' : t)), 3400); };
+  const act: Act = (p) => p.then(setView).catch((e) => say(e.message));
 
   useEffect(() => {
-    fetch(API + '/state').then((r) => r.json()).then(setView).catch(() => say('pagepass server is not reachable'));
+    fetch(API + '/state').then((r) => r.json()).then(setView).catch(() => say('pagepass is not reachable. Is it still running?'));
     const es = new EventSource(API + '/stream');
     es.addEventListener('state', (e) => setView(JSON.parse((e as MessageEvent).data)));
     es.addEventListener('log', (e) => {
@@ -62,6 +89,8 @@ function App({ host }: { host: HTMLElement }) {
     });
     return () => es.close();
   }, []);
+  // While you pick an element or write a comment the panels step aside, so nothing on the page is covered.
+  useEffect(() => { mount.classList.toggle('picking', commenting || !!draft); }, [commenting, draft]);
   useEffect(() => save('left', left), [left]);
   useEffect(() => save('right', right), [right]);
 
@@ -69,6 +98,7 @@ function App({ host }: { host: HTMLElement }) {
   const route = useMemo(() => matchRoute(path, routes), [path, routes]);
   const page = view?.pages.find((p) => p.route === route) ?? null;
   const here = (view?.comments ?? []).filter((c) => c.route === (route ?? path)).sort((a, b) => (a.at < b.at ? -1 : 1));
+  const size = sizeOf(width);
 
   // Remember the last real URL seen for a dynamic route, so the page list can open it again.
   useEffect(() => {
@@ -77,28 +107,45 @@ function App({ host }: { host: HTMLElement }) {
 
   // Keep pins on their elements while the page scrolls or re-renders.
   useEffect(() => {
-    const bump = () => tick((n) => n + 1);
+    const bump = () => { tick((n) => n + 1); setWidth(innerWidth); };
     const t = setInterval(bump, 400);
     addEventListener('scroll', bump, true); addEventListener('resize', bump);
     return () => { clearInterval(t); removeEventListener('scroll', bump, true); removeEventListener('resize', bump); };
   }, []);
 
-  const setStatus = (status: PageStatus, note?: string) => {
-    const r = route ?? path;
-    const chain = route ? Promise.resolve() : post('/event', { type: 'page.add', route: path }).then(() => {});
-    return act(chain.then(() => post('/event', { type: 'page.status', route: r, status, note })));
-  };
+  // Once an agent says a comment is done, take the "after" picture the first time the reviewer sees the element.
+  useEffect(() => {
+    if (!view?.project.shots) return;
+    for (const c of here) {
+      if (c.status !== 'implemented') { tried.current.delete(c.id); continue; }
+      if (c.shots?.after || !c.shots?.before || !c.anchor || tried.current.has(c.id)) continue;
+      if (!locate(c.anchor, true)) continue;
+      tried.current.add(c.id);
+      setTimeout(async () => {
+        const el = locate(c.anchor!, true);
+        const data = el && await capture(el);
+        if (data) void post('/shot', { commentId: c.id, kind: 'after', data }).then(setView).catch(() => {});
+      }, 1500); // let hot reload settle first
+    }
+  }, [view, route]);
+
+  const ensurePage = () => (route ? Promise.resolve() : post('/event', { type: 'page.add', route: path }).then(() => {}));
+  const setStatus = (status: PageStatus, note?: string) =>
+    act(ensurePage().then(() => post('/event', { type: 'page.status', route: route ?? path, status, note, viewport: { w: innerWidth, h: innerHeight } })));
   const openable = (p: PageView) => (p.dynamic ? p.example : p.route);
   const go = (p: PageView) => { const u = openable(p); if (u) location.assign(u); else say(`${p.route} needs a real example. Open one in the app and it will be remembered.`); };
+  const needs = (p: PageView) => p.inScope && (p.status === 'unreviewed' || !!p.stale || p.missing.includes(size));
   const next = () => {
     if (!view) return;
-    const todo = view.pages.filter((p) => p.inScope && (p.status === 'unreviewed' || p.stale) && p.route !== route);
+    const todo = view.pages.filter((p) => needs(p) && p.route !== route);
     const i = view.pages.findIndex((p) => p.route === route);
     const ordered = [...todo.filter((p) => view.pages.indexOf(p) > i), ...todo.filter((p) => view.pages.indexOf(p) < i)];
     const target = ordered.find(openable);
     if (target) go(target);
-    else say(ordered.length ? `${ordered.length} page(s) left, all dynamic routes with no example yet.` : 'Nothing left to review in this scope.');
+    else say(ordered.length ? `${ordered.length} left, all pages with a variable in the address and no example yet.` : 'Nothing left to review in this scope.');
   };
+  const approve = () => { void setStatus('approved').then(() => say(`Approved at ${SIZE_LABEL[size]}. Press N for the next page.`)); };
+  const showComment = (id: string) => { setRight(true); setTab('page'); setFlash(id); setTimeout(() => setFlash((f) => (f === id ? null : f)), 1400); };
 
   // Comment mode: the page must not react to the click that picks an element.
   useEffect(() => {
@@ -111,7 +158,8 @@ function App({ host }: { host: HTMLElement }) {
       stop(e);
       const el = e.target as Element;
       const sel = String(getSelection() ?? '').trim();
-      setDraft({ anchor: describe(el), x: Math.min(e.clientX, innerWidth - 340), y: Math.min(e.clientY + 12, innerHeight - 300), selectedText: sel ? sel.slice(0, 400) : undefined });
+      setDraft({ anchor: describe(el), x: Math.min(e.clientX, innerWidth - 360), y: Math.min(e.clientY + 14, innerHeight - 330),
+        selectedText: sel ? sel.slice(0, 400) : undefined, shot: view?.project.shots ? capture(el) : null });
       setCommenting(false);
     };
     // Some designs put text under a click-through layer; while picking, every element must be hittable.
@@ -127,13 +175,13 @@ function App({ host }: { host: HTMLElement }) {
   // Shortcuts are single keys, so they are ignored while typing or when a modifier is held.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { if (commenting || draft) { setCommenting(false); setDraft(null); e.stopPropagation(); } return; }
+      if (e.key === 'Escape') { if (zoom || commenting || draft) { setZoom(null); setCommenting(false); setDraft(null); e.stopPropagation(); } return; }
       if (typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
       const run = (f: () => void) => { e.preventDefault(); e.stopImmediatePropagation(); f(); };
       if (k === 'c') run(() => { setDraft(null); setCommenting((v) => !v); });
       else if (k === 'n') run(next);
-      else if (k === 'a') run(() => setStatus('approved'));
+      else if (k === 'a') run(approve);
       else if (k === '[') run(() => setLeft((v) => !v));
       else if (k === ']') run(() => setRight((v) => !v));
     };
@@ -144,84 +192,114 @@ function App({ host }: { host: HTMLElement }) {
   if (!view) return null;
   const c = view.coverage;
   const hr = hover?.getBoundingClientRect();
-  const shown = page ? (page.stale ? 'stale' : page.status) : 'unreviewed';
+  const waitingAll = view.comments.filter((x) => WAITING.includes(x.status));
+  const active = view.tasks.filter((t) => ['queued', 'running', 'needs_reply'].includes(t.status)).length;
 
   return (
     <>
-      {left && <Pages view={view} route={route} go={go} close={() => setLeft(false)} act={act} />}
+      {left && <Pages view={view} route={route} go={go} close={() => setLeft(false)} act={act} needs={needs} />}
       {right && (
-        <aside class="dock right" aria-label="Comments and agents">
-          <div class="tabs">
-            <button class={tab === 'comments' ? 'on' : ''} onClick={() => setTab('comments')}>This page ({here.length})</button>
-            <button class={tab === 'agents' ? 'on' : ''} onClick={() => setTab('agents')}>Agents ({view.tasks.filter((t) => ['queued', 'running', 'needs_reply'].includes(t.status)).length})</button>
-            <button class="ghost" style="flex:none" aria-label="Close panel" onClick={() => setRight(false)}>✕</button>
-          </div>
-          {tab === 'comments'
-            ? <Comments view={view} page={page} comments={here} act={act} say={say} />
-            : <Agents view={view} logs={logs} setLogs={setLogs} act={act} />}
+        <aside class="dock right" aria-label="Feedback and agents">
+          <header>
+            <div class="seg" role="tablist">
+              <button role="tab" aria-selected={tab === 'page'} class={tab === 'page' ? 'on' : ''} onClick={() => setTab('page')}>This page <span class="ct">{here.length}</span></button>
+              <button role="tab" aria-selected={tab === 'all'} class={tab === 'all' ? 'on' : ''} onClick={() => setTab('all')}>All open <span class="ct">{waitingAll.length}</span></button>
+              <button role="tab" aria-selected={tab === 'agents'} class={tab === 'agents' ? 'on' : ''} onClick={() => setTab('agents')}>Agents <span class="ct">{active}</span></button>
+            </div>
+            <button class="ghost icon" aria-label="Close panel" onClick={() => setRight(false)}><Icon name="x" /></button>
+          </header>
+          {tab === 'page' && <Comments view={view} page={page} comments={here} act={act} say={say} flash={flash} zoom={setZoom} startComment={() => { setDraft(null); setCommenting(true); }} />}
+          {tab === 'all' && <AllOpen view={view} comments={waitingAll} route={route} go={go} act={act} say={say} zoom={setZoom} />}
+          {tab === 'agents' && <Agents view={view} logs={logs} setLogs={setLogs} act={act} />}
         </aside>
       )}
 
+      {commenting && <div class="hint" role="status">Click anything on the page to comment on it<kbd>Esc</kbd></div>}
       {commenting && hr && <><div class="hl" style={{ left: hr.left + 'px', top: hr.top + 'px', width: hr.width + 'px', height: hr.height + 'px' }} />
-        <div class="hltag" style={{ left: hr.left + 'px', top: Math.max(0, hr.top - 20) + 'px' }}>{hover!.tagName.toLowerCase()}</div></>}
+        <div class="hltag" style={{ left: hr.left + 'px', top: Math.max(2, hr.top - 24) + 'px' }}>{hover!.tagName.toLowerCase()}</div></>}
 
       {here.map((cm, i) => {
         if (!cm.anchor || ['verified', 'rejected', 'deferred'].includes(cm.status)) return null;
-        const el = locate(cm.anchor);
+        const el = locate(cm.anchor, cm.status === 'implemented');
         if (!el) return null;
         const r = el.getBoundingClientRect();
         if (r.bottom < 0 || r.top > innerHeight || !r.width) return null;
-        return <button class={'pin ' + cm.status} title={cm.text} aria-label={`Comment ${i + 1}: ${cm.text}`}
-          style={{ left: Math.min(innerWidth - 24, r.right - 11) + 'px', top: Math.max(0, r.top - 11) + 'px' }}
-          onClick={() => { setRight(true); setTab('comments'); }}>{i + 1}</button>;
+        return <button class={'pin ' + cm.status} aria-label={`Comment ${i + 1}: ${cm.text}`}
+          style={{ left: Math.min(innerWidth - 28, r.right - 12) + 'px', top: Math.max(2, r.top - 12) + 'px' }}
+          onClick={() => showComment(cm.id)}>{i + 1}</button>;
       })}
 
-      {draft && <Composer draft={draft} cancel={() => setDraft(null)} submit={(d, more) => {
-        const r = route ?? path;
-        const chain = route ? Promise.resolve() : post('/event', { type: 'page.add', route: path }).then(() => {});
-        act(chain.then(() => post('/event', { type: 'comment.add', commentId: 'c_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), route: r, url: path, anchor: draft.anchor, selectedText: draft.selectedText, ...d })));
-        setDraft(null);
-        if (more) setCommenting(true); else { setRight(true); setTab('comments'); } // adding another: keep the page clear
-      }} />}
+      {draft && <Composer draft={draft} cancel={() => setDraft(null)}
+        existing={here.filter((x) => x.anchor?.selector === draft.anchor.selector && WAITING.includes(x.status))}
+        submit={(d, more) => {
+          const commentId = 'c_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+          const shot = draft.shot;
+          void act(ensurePage().then(() => post('/event', { type: 'comment.add', commentId, route: route ?? path, url: path, anchor: draft.anchor, selectedText: draft.selectedText, ...d })))
+            .then(() => shot).then((data) => { if (data) void post('/shot', { commentId, kind: 'before', data }).then(setView).catch(() => {}); });
+          setDraft(null);
+          if (more) setCommenting(true); else showComment(commentId); // adding another: keep the page clear
+        }} />}
+
+      {zoom && <div class="lightbox" role="dialog" aria-label="Before and after" onClick={() => setZoom(null)}>
+        <div class="pair">
+          {zoom.shots?.before && <figure><figcaption>Before</figcaption><img src={`${API}/shot/${zoom.id}/before?t=${zoom.shots.before}`} alt="The element when the comment was written" /></figure>}
+          {zoom.shots?.after && <figure><figcaption>After</figcaption><img src={`${API}/shot/${zoom.id}/after?t=${zoom.shots.after}`} alt="The element after the agent's change" /></figure>}
+        </div>
+      </div>}
 
       {toast && <div class="toast" role="status">{toast}</div>}
 
-      <nav class="bar" aria-label="pagepass">
-        <button class={left ? 'on' : ''} onClick={() => setLeft(!left)} title="Pages  [">Pages</button>
-        <span class="cov" title="Reviewed pages out of pages in scope. Changed and blocked pages do not count."><b>{c.reviewed}/{c.required}</b> reviewed · <b>{c.approved}</b> approved</span>
+      <nav class="bar" aria-label="pagepass review bar">
+        <button class={'b' + (left ? ' on' : '')} onClick={() => setLeft(!left)} aria-pressed={left} data-tip={`${c.reviewed} of ${c.required} pages reviewed, ${c.approved} approved  [`}>
+          <Ring value={c.reviewed} total={c.required} /><span class="cov"><b>{c.reviewed}</b>/{c.required}</span>
+        </button>
         <span class="sep" />
-        <span class={'dot ' + shown} title={page?.stale ? 'Source changed since the last review' : STATUS_LABEL[page?.status ?? 'unreviewed']} />
-        <span class="route" title={route ?? path}>{route ?? path}</span>
-        <button class={commenting ? 'on' : ''} onClick={() => { setDraft(null); setCommenting(!commenting); }}>Comment <kbd>C</kbd></button>
-        <button onClick={() => setStatus('approved')}>Approve <kbd>A</kbd></button>
-        <StatusMenu setStatus={setStatus} />
-        <button class="primary" onClick={next}>Next <kbd style="background:none;color:#cbd5e1;border-color:#4b5563">N</kbd></button>
+        <StatusMenu page={page} label={route ?? path} setStatus={setStatus} />
+        <button class={'b' + (commenting ? ' picking' : '')} aria-pressed={commenting} onClick={() => { setDraft(null); setCommenting(!commenting); }}><Icon name="comment" /><span class="lbl">Comment</span><kbd>C</kbd></button>
+        <button class="b" onClick={approve}><Icon name="check" /><span class="lbl">Approve</span><kbd>A</kbd></button>
+        <button class="b next" onClick={next} data-tip="Next page that needs review"><span class="lbl">Next</span><kbd>N</kbd><Icon name="arrow" /></button>
         <span class="sep" />
-        <button class={right ? 'on' : ''} onClick={() => setRight(!right)} title="Comments and agents  ]">
-          Notes{c.toVerify ? ` · ${c.toVerify} to check` : c.openComments ? ` · ${c.openComments}` : ''}
+        <button class={'b' + (right ? ' on' : '')} onClick={() => setRight(!right)} aria-pressed={right} data-tip="Feedback and agents  ]">
+          <Icon name="chat" /><span class="lbl">Feedback</span>
+          {c.toVerify ? <span class="count check" aria-label={`${c.toVerify} fixes to check`}>{c.toVerify}</span> : c.openComments ? <span class="count" aria-label={`${c.openComments} open`}>{c.openComments}</span> : null}
         </button>
       </nav>
     </>
   );
 }
 
-function StatusMenu({ setStatus }: { setStatus: (s: PageStatus, note?: string) => void }) {
+const CHOICES: { status: PageStatus; title: string; hint: string }[] = [
+  { status: 'approved', title: 'Approved', hint: 'Looks right as it is.' },
+  { status: 'reviewed', title: 'Reviewed', hint: 'Looked at it, no decision yet.' },
+  { status: 'changes', title: 'Changes requested', hint: 'Needs the fixes in the comments.' },
+  { status: 'blocked', title: 'Blocked', hint: 'Could not be reviewed. Stays on the to-do list.' },
+  { status: 'out_of_scope', title: 'Out of scope', hint: 'Leave this page out of the count.' },
+];
+
+function StatusMenu({ page, label, setStatus }: { page: PageView | null; label: string; setStatus: (s: PageStatus, note?: string) => unknown }) {
   const [open, setOpen] = useState(false);
-  const pick = (s: PageStatus, ask?: string) => () => {
-    setOpen(false);
-    if (!ask) return setStatus(s);
-    const note = prompt(ask);
-    if (note !== null) setStatus(s, note || undefined);
-  };
+  const [asking, setAsking] = useState(false);
+  const [why, setWhy] = useState('');
+  const ref = useRef<HTMLSpanElement>(null);
+  const close = () => { setOpen(false); setAsking(false); setWhy(''); };
+  useDismiss(open, close, ref);
+  const pick = (s: PageStatus, note?: string) => { close(); setStatus(s, note); };
   return (
-    <span class="menu">
-      <button aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>More</button>
+    <span class="menu" ref={ref}>
+      <button class={'b where' + (open ? ' on' : '')} aria-haspopup="menu" aria-expanded={open} onClick={() => (open ? close() : setOpen(true))} data-tip={open ? undefined : stateOf(page)}>
+        <span class={'dot ' + dotOf(page)} /><span class="mono">{label}</span><Icon name="chevron" size={14} />
+      </button>
       {open && <div class="pop" role="menu">
-        <button role="menuitem" onClick={pick('reviewed')}>Reviewed, no decision yet</button>
-        <button role="menuitem" onClick={pick('changes')}>Changes requested</button>
-        <button role="menuitem" onClick={pick('blocked', 'Why can this page not be reviewed?')}>Blocked…</button>
-        <button role="menuitem" onClick={pick('out_of_scope')}>Out of scope</button>
-        <button role="menuitem" onClick={pick('unreviewed')}>Reset to not reviewed</button>
+        {page?.note && <div class="note plain" style="margin:4px 4px 6px"><span>{STATUS_LABEL[page.status]}: {page.note}</span></div>}
+        {CHOICES.map((o) => <button role="menuitem" class={'item' + (page?.status === o.status && !page.stale ? ' cur' : '')} onClick={() => (o.status === 'blocked' ? setAsking(true) : pick(o.status))}>
+          <span class={'dot ' + o.status} /><span><b>{o.title}</b><small>{o.hint}</small></span>
+        </button>)}
+        {asking && <form onSubmit={(e) => { e.preventDefault(); pick('blocked', why.trim() || undefined); }}>
+          <input type="text" ref={focusOnce} value={why} onInput={(e) => setWhy((e.target as HTMLInputElement).value)} placeholder="What is in the way? (optional)" aria-label="Why the page is blocked" />
+          <button class="primary sm" type="submit">Mark blocked</button>
+        </form>}
+        <div class="rule" />
+        <button role="menuitem" class="item" onClick={() => pick('unreviewed')}><span class="dot" /><span><b>Clear status</b><small>Back to not reviewed.</small></span></button>
       </div>}
     </span>
   );
@@ -229,158 +307,242 @@ function StatusMenu({ setStatus }: { setStatus: (s: PageStatus, note?: string) =
 
 type Filter = 'all' | 'todo' | 'stale' | 'feedback';
 
-function Pages({ view, route, go, close, act }: { view: View; route: string | null; go: (p: PageView) => void; close: () => void; act: (p: Promise<View>) => void }) {
+function Pages({ view, route, go, close, act, needs }: { view: View; route: string | null; go: (p: PageView) => void; close: () => void; act: Act; needs: (p: PageView) => boolean }) {
   const [filter, setFilter] = useState<Filter>('all');
+  const [q, setQ] = useState('');
   const [editing, setEditing] = useState(!view.session);
   const [goal, setGoal] = useState(view.session?.goal ?? '');
   const [scope, setScope] = useState(view.session?.scope ?? '');
+  const [phone, setPhone] = useState(view.session?.sizes.includes('phone') ?? false);
   const c = view.coverage;
+  const sized = !!view.session?.sizes.length;
   const groups = [...new Set(view.pages.map((p) => p.group))];
-  const list = view.pages.filter((p) => p.inScope).filter((p) =>
-    filter === 'all' ? true : filter === 'todo' ? p.status === 'unreviewed' : filter === 'stale' ? !!p.stale : p.openComments + p.toVerify > 0);
+  const inScope = view.pages.filter((p) => p.inScope);
+  const tests: Record<Filter, (p: PageView) => boolean> = { all: () => true, todo: needs, stale: (p) => !!p.stale, feedback: (p) => p.openComments + p.toVerify > 0 };
+  const list = inScope.filter(tests[filter]).filter((p) => !q.trim() || p.route.toLowerCase().includes(q.trim().toLowerCase()));
   const pct = (n: number) => (c.required ? (n / c.required) * 100 : 0) + '%';
   const stalePage = view.pages.find((p) => p.route === route && p.stale);
+  const start = (e: Event) => {
+    e.preventDefault();
+    if (!goal.trim()) return;
+    void act(post('/event', { type: 'session.start', sessionId: 's_' + Date.now().toString(36), goal: goal.trim(), scope: scope || null, sizes: phone ? ['desktop', 'phone'] : [] }));
+    setEditing(false);
+  };
 
   return (
     <aside class="dock left" aria-label="Pages">
-      <header><h2>{view.project.name}</h2><span class="chip">{view.project.branch ?? 'no git'}</span><button class="ghost" aria-label="Close panel" onClick={close}>✕</button></header>
+      <header><h2>{view.project.name}</h2><span class="chip mono" title={view.project.branch ?? ''}>{view.project.branch ?? 'no git'}</span><button class="ghost icon" aria-label="Close panel" onClick={close}><Icon name="x" /></button></header>
       <div class="goal">
         {editing ? (
-          <form onSubmit={(e) => { e.preventDefault(); if (!goal.trim()) return; act(post('/event', { type: 'session.start', sessionId: 's_' + Date.now().toString(36), goal: goal.trim(), scope: scope || null })); setEditing(false); }}>
-            <p class="label">What is this review for?</p>
-            <textarea value={goal} onInput={(e) => setGoal((e.target as HTMLTextAreaElement).value)} placeholder="For example: polish the layout and copy on every community page before launch" />
-            <div style="display:flex;gap:6px;margin-top:6px">
-              <select aria-label="Scope" value={scope} onChange={(e) => setScope((e.target as HTMLSelectElement).value)}>
-                <option value="">All pages</option>
-                {groups.map((g) => <option value={g}>{g} only</option>)}
+          <form onSubmit={start}>
+            <p class="label" style="margin:0">What is this review for?</p>
+            <textarea value={goal} onInput={(e) => setGoal((e.target as HTMLTextAreaElement).value)} placeholder="For example: tidy the layout and wording on every applicant page before the pilot" aria-label="Review goal" />
+            <label class="check"><input type="checkbox" checked={phone} onChange={(e) => setPhone((e.target as HTMLInputElement).checked)} />Check every page at phone width too</label>
+            <div class="rowf">
+              <select aria-label="Which pages" value={scope} onChange={(e) => setScope((e.target as HTMLSelectElement).value)}>
+                <option value="">All {view.pages.length} pages</option>
+                {groups.map((g) => <option value={g}>{g} only ({view.pages.filter((p) => p.group === g).length})</option>)}
               </select>
-              <button class="primary" type="submit" style="flex:none">Start</button>
+              {view.session && <button type="button" class="ghost" onClick={() => setEditing(false)}>Cancel</button>}
+              <button class="primary" type="submit" disabled={!goal.trim()}>Start</button>
             </div>
           </form>
         ) : (
           <>
-            <p class="label">Goal{view.session?.scope ? ` · ${view.session.scope} only` : ''}</p>
-            <p>{view.session?.goal}</p>
-            <div class="meter" role="img" aria-label={`${c.reviewed} of ${c.required} reviewed`}>
-              <i style={{ width: pct(c.approved), background: 'var(--ok)' }} /><i style={{ width: pct(c.reviewed - c.approved), background: '#94a3b8' }} />
-              <i style={{ width: pct(c.stale), background: 'var(--warn)' }} /><i style={{ width: pct(c.blocked), background: 'var(--bad)' }} />
+            <p class="label">Goal{view.session?.scope ? ` · ${view.session.scope} only` : ''}{sized ? ' · desktop and phone' : ''}</p>
+            <p class="text">{view.session?.goal}</p>
+            <div class="big"><b>{c.reviewed}</b><span>of {c.required} pages reviewed</span></div>
+            <div class="meter" role="img" aria-label={`${c.reviewed} of ${c.required} reviewed, ${c.approved} approved`}>
+              <i style={{ width: pct(c.approved), background: 'var(--ok)' }} /><i style={{ width: pct(c.reviewed - c.approved), background: '#7d838c' }} />
+              <i style={{ width: pct(c.stale + c.partial), background: '#f08c00' }} /><i style={{ width: pct(c.blocked), background: 'var(--bad)' }} />
             </div>
             <div class="nums">
-              <span><b>{c.reviewed}/{c.required}</b> reviewed</span><span><b>{c.approved}/{c.required}</b> approved</span>
-              <span><b>{c.stale}</b> changed since review</span><span><b>{c.blocked}</b> blocked</span>
-              <span><b>{c.unreviewed}</b> never reviewed</span><span><b>{c.excluded}</b> out of scope</span>
+              <span><i style="background:var(--ok)" /><b>{c.approved}</b> approved</span>
+              <span><i style="background:#7d838c" /><b>{c.reviewed - c.approved}</b> reviewed only</span>
+              <span><i style="background:#f08c00" /><b>{c.stale}</b> changed since</span>
+              {sized && <span><i style="background:#f08c00" /><b>{c.partial}</b> one width only</span>}
+              <span><i style="background:var(--bad)" /><b>{c.blocked}</b> blocked</span>
+              <span><i style="background:var(--line-2)" /><b>{c.unreviewed}</b> not reviewed</span>
+              {c.excluded > 0 && <span><i style="border:1px dashed var(--faint)" /><b>{c.excluded}</b> out of scope</span>}
             </div>
-            <div class="acts"><button onClick={() => setEditing(true)}>New goal</button><a href={API + '/export'} target="_blank" rel="noreferrer"><button>Export Markdown</button></a></div>
+            <div class="acts">
+              <button class="sm" onClick={() => setEditing(true)}><Icon name="target" size={14} />New goal</button>
+              <button class="sm" onClick={() => window.open(API + '/export', '_blank', 'noopener')}><Icon name="download" size={14} />Export</button>
+            </div>
           </>
         )}
       </div>
-      {view.project.scanError && <div class="warnbox">{view.project.scanError}</div>}
-      {stalePage?.stale && <div class="warnbox">This page was {STATUS_LABEL[stalePage.status].toLowerCase()} before, and files it uses have changed since:
-        {stalePage.stale.unknown ? ' the reviewed commit is not in this checkout, so the change cannot be measured.' : ' ' + stalePage.stale.files.slice(0, 6).join(', ') + (stalePage.stale.files.length > 6 ? ` and ${stalePage.stale.files.length - 6} more` : '')}</div>}
-      <div class="filters">
-        {(['all', 'todo', 'stale', 'feedback'] as Filter[]).map((f) => <button class={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
-          {{ all: 'All', todo: 'Not reviewed', stale: 'Changed', feedback: 'Has feedback' }[f]}</button>)}
+      {view.project.scanError && <div class="note"><Icon name="alert" size={15} /><span>{view.project.scanError}</span></div>}
+      {stalePage?.stale && <div class="note"><Icon name="alert" size={15} /><span>This page was {STATUS_LABEL[stalePage.status].toLowerCase()}, and files it uses have changed since:
+        {stalePage.stale.unknown ? ' the reviewed commit is not in this checkout, so the change cannot be measured.' : ' ' + stalePage.stale.files.slice(0, 5).join(', ') + (stalePage.stale.files.length > 5 ? ` and ${stalePage.stale.files.length - 5} more` : '')}</span></div>}
+      <div class="tools">
+        <div class="search"><Icon name="search" /><input type="text" value={q} onInput={(e) => setQ((e.target as HTMLInputElement).value)} placeholder="Find a page" aria-label="Find a page" /></div>
+        <div class="seg" role="group" aria-label="Filter pages">
+          {(['all', 'todo', 'stale', 'feedback'] as Filter[]).map((f) => <button class={filter === f ? 'on' : ''} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+            {{ all: 'All', todo: 'To do', stale: 'Changed', feedback: 'Feedback' }[f]} <span class="ct">{inScope.filter(tests[f]).length}</span></button>)}
+        </div>
       </div>
       <div class="scroll">
         {groups.map((g) => {
           const rows = list.filter((p) => p.group === g);
           if (!rows.length) return null;
           return <section>
-            <div class="group"><span>{g}</span><span>{rows.filter((p) => p.status !== 'unreviewed' && !p.stale).length}/{rows.length}</span></div>
-            {rows.map((p) => <button class={'row' + (p.route === route ? ' cur' : '')} onClick={() => go(p)} title={p.file || p.route}>
-              <span class={'dot ' + (p.stale ? 'stale' : p.status)} aria-label={p.stale ? 'Changed since review' : STATUS_LABEL[p.status]} />
+            <div class="group"><span>{g}</span><span>{rows.filter((p) => !needs(p) && p.status !== 'blocked').length}/{rows.length}</span></div>
+            {rows.map((p) => <button class={'row' + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
+              <span class={'dot ' + dotOf(p)} />
               <span class="r">{p.route}</span>
-              <span class="n">{p.toVerify ? `${p.toVerify} to check` : p.openComments ? `${p.openComments} open` : p.dynamic && !p.example ? 'needs example' : ''}</span>
+              {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
+              {sized && <span class="sz" aria-label={`Checked at: ${p.sizes.join(', ') || 'no width yet'}`}>
+                <span class={p.sizes.includes('desktop') ? 'got' : ''}><Icon name="desktop" size={13} /></span><span class={p.sizes.includes('phone') ? 'got' : ''}><Icon name="phone" size={13} /></span>
+              </span>}
             </button>)}
           </section>;
         })}
-        {!list.length && <div class="empty">No pages match this filter.</div>}
+        {!list.length && <div class="empty"><span class="badge"><Icon name="search" size={18} /></span><b>No pages here</b><span>Nothing matches this filter{q ? ' and search' : ''}.</span></div>}
       </div>
     </aside>
   );
 }
 
-function Composer({ draft, submit, cancel }: { draft: { anchor: Anchor | null; x: number; y: number; selectedText?: string }; submit: (d: { text: string; category: Category; replacement?: string }, more: boolean) => void; cancel: () => void }) {
+function Composer({ draft, existing, submit, cancel }: { draft: Draft; existing: Comment[]; submit: (d: { text: string; category: Category; replacement?: string }, more: boolean) => void; cancel: () => void }) {
   const [text, setText] = useState('');
   const [category, setCategory] = useState<Category>(draft.selectedText ? 'content' : 'visual');
   const [replacement, setReplacement] = useState('');
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => ref.current?.focus(), []);
   const ok = text.trim() || replacement.trim();
-  const send = (more: boolean) => { if (!ok) return; submit({ text: text.trim() || `Replace text with: ${replacement.trim()}`, category, replacement: replacement.trim() || undefined }, more); };
-  const original = draft.selectedText ?? draft.anchor?.text;
+  const send = (more: boolean) => { if (!ok) return; submit({ text: text.trim() || `Replace the text with: ${replacement.trim()}`, category, replacement: replacement.trim() || undefined }, more); };
+  const original = draft.selectedText ?? draft.anchor.text;
   return (
     <form class="composer" style={{ left: Math.max(8, draft.x) + 'px', top: Math.max(8, draft.y) + 'px' }} onSubmit={(e) => { e.preventDefault(); send(false); }}
-      onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(false); } else if (e.key === 'Enter' && e.shiftKey && e.altKey) { e.preventDefault(); send(true); } }}>
-      <div class="meta" style="margin:0">{draft.anchor?.components?.[0] ? draft.anchor.components[0] + ' · ' : ''}{draft.anchor?.tag}{original ? ` · "${original.slice(0, 48)}"` : ''}</div>
+      onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(e.shiftKey); } }}>
+      <div class="on-el"><span class="chip mono">{draft.anchor.components?.[0] ?? draft.anchor.tag}</span><span>{original ? `“${original.slice(0, 60)}”` : `<${draft.anchor.tag}>`}</span></div>
+      {existing.length > 0 && <div class="note" style="margin:0"><Icon name="alert" size={15} /><span>Already {existing.length === 1 ? 'a comment' : `${existing.length} comments`} on this element: “{existing[0].text.slice(0, 80)}”</span></div>}
       <textarea ref={ref} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} placeholder="What should change here?" aria-label="Comment" />
-      <div class="cats" role="group" aria-label="Category">
-        {CATEGORIES.map((k) => <button type="button" class={category === k ? 'on' : ''} onClick={() => setCategory(k)}>{k}</button>)}
+      <div class="cats" role="group" aria-label="Kind of feedback">
+        {CATEGORIES.map((k) => <button type="button" class={category === k ? 'on' : ''} aria-pressed={category === k} onClick={() => setCategory(k)}>{k}</button>)}
       </div>
       {category === 'content' && original && <input type="text" value={replacement} onInput={(e) => setReplacement((e.target as HTMLInputElement).value)} placeholder="New wording (optional)" aria-label="New wording" />}
-      <div style="display:flex;gap:6px;justify-content:flex-end">
-        <button type="button" class="ghost" onClick={cancel}>Cancel</button>
-        <button type="button" disabled={!ok} onClick={() => send(true)}>Save and add another</button>
-        <button type="submit" class="primary" disabled={!ok}>Save</button>
+      <div class="rowf">
+        <button type="button" class="ghost sm" onClick={cancel}>Cancel</button><span class="sp" />
+        <button type="button" class="sm" disabled={!ok} onClick={() => send(true)} data-tip="Save and pick another element  ⌘⇧↵">Save, add another</button>
+        <button type="submit" class="primary sm" disabled={!ok} data-tip="⌘↵">Save</button>
       </div>
     </form>
   );
 }
 
-function Comments({ view, page, comments, act, say }: { view: View; page: PageView | null; comments: Comment[]; act: (p: Promise<View>) => void; say: (m: string) => void }) {
+function CommentCard({ c, n, view, act, flash, zoom, pick, children }: { c: Comment; n?: number; view: View; act: Act; flash?: boolean; zoom: (c: Comment) => void; pick?: { on: boolean; toggle: () => void }; children?: ComponentChildren }) {
+  const [mode, setMode] = useState<'idle' | 'edit' | 'reopen'>('idle');
+  const [text, setText] = useState('');
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (flash) ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }, [flash]);
+  const status = (s: string) => act(post('/event', { type: 'comment.status', commentId: c.id, status: s }));
+  const task = view.tasks.find((t) => t.id === c.taskId);
+  const here = c.url === location.pathname;
+  const detached = here && c.anchor && !locate(c.anchor, c.status === 'implemented');
+  const done = () => {
+    if (mode === 'edit' && text.trim()) void act(post('/event', { type: 'comment.edit', commentId: c.id, text: text.trim() }));
+    if (mode === 'reopen') void act((text.trim() ? post('/event', { type: 'comment.reply', commentId: c.id, text: text.trim() }) : Promise.resolve(view)).then(() => post('/event', { type: 'comment.status', commentId: c.id, status: 'reopened' })));
+    setMode('idle'); setText('');
+  };
+  const open = c.status === 'open' || c.status === 'reopened';
+  return (
+    <div class={'card' + (flash ? ' flash' : '')} ref={ref}>
+      <div class="top">
+        {pick && <input type="checkbox" aria-label="Include when sending to an agent" checked={pick.on} onChange={pick.toggle} />}
+        {n !== undefined && <span class="num">{n}</span>}
+        <span class="chip">{c.category}</span><span class={'chip ' + c.status}>{COMMENT_LABEL[c.status]}</span>
+        <span class="sp" />
+        {open && mode === 'idle' && <button class="ghost sm icon" aria-label="Edit comment" data-tip="Edit" onClick={() => { setText(c.text); setMode('edit'); }}><Icon name="edit" size={14} /></button>}
+      </div>
+      {mode !== 'edit' && <p>{c.text}</p>}
+      {mode !== 'idle' && <form class="inline" onSubmit={(e) => { e.preventDefault(); done(); }} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); done(); } }}>
+        <textarea ref={focusOnce} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} placeholder={mode === 'reopen' ? 'What is still wrong? (optional)' : ''} aria-label={mode === 'reopen' ? 'What is still wrong' : 'Comment text'} />
+        <div class="rowf"><button type="button" class="ghost sm" onClick={() => { setMode('idle'); setText(''); }}>Cancel</button><button type="submit" class="primary sm">{mode === 'reopen' ? 'Send back' : 'Save'}</button></div>
+      </form>}
+      {c.replacement && <div class="swap"><del>{c.selectedText ?? c.anchor?.text}</del><ins>{c.replacement}</ins></div>}
+      {(c.shots?.before || c.shots?.after) && <div class={'shots' + (c.shots.before && c.shots.after ? '' : ' one')}>
+        {c.shots.before && <button onClick={() => zoom(c)} aria-label="Open the before picture"><img src={`${API}/shot/${c.id}/before?t=${c.shots.before}`} alt="" /><span>Before</span></button>}
+        {c.shots.after && <button onClick={() => zoom(c)} aria-label="Open the after picture"><img src={`${API}/shot/${c.id}/after?t=${c.shots.after}`} alt="" /><span>After</span></button>}
+      </div>}
+      <div class="meta">{c.author}{c.anchor?.components?.[0] ? ` · ${c.anchor.components[0]}` : ''}{c.anchor?.viewport ? ` · ${c.anchor.viewport.w}px wide` : ''}{detached ? ' · element not on the page right now' : ''}</div>
+      {c.replies.map((r) => <div class="reply"><b>{r.by === 'agent' ? 'Agent' : r.by}</b>{r.text}</div>)}
+      {c.status === 'implemented' && task?.summary && <div class="reply"><b>{AGENT_LABEL[task.agent]}</b>{summaryFor(task.summary, c.id)}</div>}
+      {mode === 'idle' && <div class="acts">
+        {c.status === 'implemented' && <><button class="primary sm" onClick={() => status('verified')}><Icon name="check" size={14} />Looks right</button><button class="sm" onClick={() => setMode('reopen')}>Still wrong</button></>}
+        {c.status === 'verified' && <button class="sm" onClick={() => setMode('reopen')}>Reopen</button>}
+        {open && <><button class="ghost sm" onClick={() => status('deferred')}>Later</button><button class="ghost sm" onClick={() => status('rejected')}>Drop</button></>}
+        {['deferred', 'rejected'].includes(c.status) && <button class="sm" onClick={() => status('open')}>Restore</button>}
+        {children}
+      </div>}
+    </div>
+  );
+}
+
+/** The part of an agent's summary that is about one comment, as plain text. Falls back to the start of the summary. */
+function summaryFor(summary: string, id: string): string {
+  const plain = (t: string) => t.replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+  const line = summary.split('\n').find((l) => l.includes(id));
+  if (!line) return plain(summary).slice(0, 320);
+  const text = plain(line.replace(id, '')).replace(/^[-•\d.\s[\]():—–-]+/, '').slice(0, 480);
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+const asText = (list: Comment[]) => list.map((c, i) => `${i + 1}. (${c.category}) ${c.text}\n   page: ${c.url}${c.anchor ? `\n   element: ${c.anchor.selector}${c.anchor.text ? `\n   text: "${c.anchor.text}"` : ''}${c.anchor.components?.length ? `\n   component: ${c.anchor.components.join(' < ')}` : ''}` : ''}${c.replacement ? `\n   replace "${c.selectedText ?? c.anchor?.text ?? ''}" with "${c.replacement}"` : ''}`).join('\n\n');
+
+function Comments({ view, page, comments, act, say, flash, zoom, startComment }: { view: View; page: PageView | null; comments: Comment[]; act: Act; say: (m: string) => void; flash: string | null; zoom: (c: Comment) => void; startComment: () => void }) {
   const sendable = comments.filter((c) => ['open', 'reopened'].includes(c.status));
   const [skip, setSkip] = useState<Set<string>>(new Set());
   const installed = (Object.keys(view.agents) as AgentName[]).filter((a) => view.agents[a]);
   const [agent, setAgent] = useState<AgentName>(installed[0] ?? 'claude');
   const chosen = sendable.filter((c) => !skip.has(c.id));
-  const status = (id: string, s: string) => act(post('/event', { type: 'comment.status', commentId: id, status: s }));
-  const reopen = (id: string) => {
-    const why = prompt('What is still wrong?');
-    if (why === null) return;
-    act((why.trim() ? post('/event', { type: 'comment.reply', commentId: id, text: why.trim() }) : Promise.resolve(view)).then(() => post('/event', { type: 'comment.status', commentId: id, status: 'reopened' })));
-  };
-  const copy = () => {
-    const text = chosen.map((c, i) => `${i + 1}. (${c.category}) ${c.text}\n   page: ${c.url}${c.anchor ? `\n   element: ${c.anchor.selector}${c.anchor.text ? `\n   text: "${c.anchor.text}"` : ''}${c.anchor.components?.length ? `\n   component: ${c.anchor.components.join(' < ')}` : ''}` : ''}${c.replacement ? `\n   replace "${c.selectedText ?? c.anchor?.text ?? ''}" with "${c.replacement}"` : ''}`).join('\n\n');
-    navigator.clipboard.writeText(`Feedback on ${page?.route ?? location.pathname}${page?.file ? ` (${page.file})` : ''}:\n\n${text}`).then(() => say('Copied. Paste it into any agent.'), () => say('Could not copy to the clipboard.'));
-  };
+  const copy = () => navigator.clipboard.writeText(`Feedback on ${page?.route ?? location.pathname}${page?.file ? ` (${page.file})` : ''}:\n\n${asText(chosen)}`)
+    .then(() => say('Copied. Paste it into any agent.'), () => say('Could not copy to the clipboard.'));
+  const send = () => act(post('/task', { commentIds: chosen.map((c) => c.id), agent }).then((v) => { say(`Sent to ${AGENT_LABEL[agent]}. Keep reviewing, it shows up under Agents.`); return v; }));
   return (
     <>
       <div class="scroll">
-        {!comments.length && <div class="empty">No comments on this page yet.<br />Press <kbd>C</kbd>, then click anything on the page.</div>}
-        {comments.map((c, i) => {
-          const detached = c.anchor && !locate(c.anchor);
-          const task = view.tasks.find((t) => t.id === c.taskId);
-          return <div class="card">
-            <div class="top">
-              {sendable.includes(c) && <input type="checkbox" aria-label="Include when sending" checked={!skip.has(c.id)} onChange={() => setSkip((s) => { const n = new Set(s); n.has(c.id) ? n.delete(c.id) : n.add(c.id); return n; })} />}
-              <span class="num">{i + 1}</span><span class="chip">{c.category}</span><span class={'chip ' + c.status}>{c.status === 'implemented' ? 'agent says done' : c.status}</span>
-            </div>
-            <p>{c.text}</p>
-            {c.replacement && <div class="meta">"{c.selectedText ?? c.anchor?.text}" → "{c.replacement}"</div>}
-            <div class="meta">{c.author}{c.anchor?.components?.[0] ? ` · ${c.anchor.components[0]}` : ''}{detached ? ' · element not found on this page now' : ''}</div>
-            {c.replies.map((r) => <div class="reply"><b>{r.by}</b> {r.text}</div>)}
-            {c.status === 'implemented' && task?.summary && <div class="reply"><b>{AGENT_LABEL[task.agent]}</b> {task.summary.slice(0, 400)}</div>}
-            <div class="acts">
-              {c.status === 'implemented' && <><button class="primary" onClick={() => status(c.id, 'verified')}>Looks right</button><button onClick={() => reopen(c.id)}>Still wrong</button></>}
-              {c.status === 'verified' && <button onClick={() => reopen(c.id)}>Reopen</button>}
-              {['open', 'reopened'].includes(c.status) && <><button onClick={() => status(c.id, 'deferred')}>Later</button><button onClick={() => status(c.id, 'rejected')}>Drop</button></>}
-              {['deferred', 'rejected'].includes(c.status) && <button onClick={() => status(c.id, 'open')}>Restore</button>}
-            </div>
-          </div>;
-        })}
+        {!comments.length && <div class="empty"><span class="badge"><Icon name="comment" size={18} /></span><b>No comments on this page</b>
+          <span>Press <kbd>C</kbd>, then click anything on the page.</span><button class="sm" style="margin-top:4px" onClick={startComment}>Add a comment</button></div>}
+        <div class="list">
+          {comments.map((c, i) => <CommentCard key={c.id} c={c} n={i + 1} view={view} act={act} flash={flash === c.id} zoom={zoom}
+            pick={sendable.includes(c) ? { on: !skip.has(c.id), toggle: () => setSkip((s) => { const n = new Set(s); if (!n.delete(c.id)) n.add(c.id); return n; }) } : undefined} />)}
+        </div>
       </div>
       {sendable.length > 0 && <div class="foot">
         {installed.length > 0 ? <>
-          <button class="primary" style="flex:1" disabled={!chosen.length} onClick={() => act(post('/task', { commentIds: chosen.map((c) => c.id), agent }).then((v) => { say(`Sent to ${AGENT_LABEL[agent]}. Keep reviewing; it will show up under Agents.`); return v; }))}>Send {chosen.length} to</button>
+          <button class="primary" style="flex:1" disabled={!chosen.length} onClick={send}><Icon name="send" size={14} />Send {chosen.length} to</button>
           <select aria-label="Agent" value={agent} onChange={(e) => setAgent((e.target as HTMLSelectElement).value as AgentName)}>{installed.map((a) => <option value={a}>{AGENT_LABEL[a]}</option>)}</select>
-        </> : <span class="meta" style="flex:1;margin:0">No agent CLI found (claude or codex).</span>}
-        <button disabled={!chosen.length} onClick={copy}>Copy</button>
+        </> : <span class="meta" style="flex:1;margin:0">Neither claude nor codex is installed here. Copy the feedback instead.</span>}
+        <button class="icon" disabled={!chosen.length} onClick={copy} aria-label="Copy as text" data-tip="Copy as text"><Icon name="copy" size={15} /></button>
       </div>}
     </>
   );
 }
 
-function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string, LogEntry[]>; setLogs: (f: (l: Record<string, LogEntry[]>) => Record<string, LogEntry[]>) => void; act: (p: Promise<View>) => void }) {
+function AllOpen({ view, comments, route, go, act, say, zoom }: { view: View; comments: Comment[]; route: string | null; go: (p: PageView) => void; act: Act; say: (m: string) => void; zoom: (c: Comment) => void }) {
+  const routes = [...new Set(comments.map((c) => c.route))];
+  if (!comments.length) return <div class="empty"><span class="badge"><Icon name="check" size={18} /></span><b>Nothing waiting</b><span>Every comment is verified, dropped or set aside for later.</span></div>;
+  return (
+    <>
+      <div class="scroll">
+        {routes.map((r) => {
+          const list = comments.filter((c) => c.route === r), p = view.pages.find((x) => x.route === r);
+          return <section>
+            <div class="pagehead"><span class={'dot ' + dotOf(p ?? null)} /><span class="mono" style="flex:1;color:var(--ink);overflow:hidden;text-overflow:ellipsis">{r}</span>
+              {r !== route && <button class="link" onClick={() => (p ? go(p) : location.assign(list[0].url))}>Open</button>}</div>
+            <div class="list" style="padding-top:6px">{list.map((c) => <CommentCard key={c.id} c={c} view={view} act={act} zoom={zoom} />)}</div>
+          </section>;
+        })}
+      </div>
+      <div class="foot"><span class="meta" style="flex:1;margin:0">{comments.length} waiting on {routes.length} page{routes.length === 1 ? '' : 's'}</span>
+        <button class="sm" onClick={() => navigator.clipboard.writeText(asText(comments)).then(() => say('Copied every open comment.'), () => say('Could not copy to the clipboard.'))}><Icon name="copy" size={14} />Copy all</button></div>
+    </>
+  );
+}
+
+function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string, LogEntry[]>; setLogs: (f: (l: Record<string, LogEntry[]>) => Record<string, LogEntry[]>) => void; act: Act }) {
   const [open, setOpen] = useState<string | null>(view.tasks.find((t) => ['running', 'needs_reply'].includes(t.status))?.id ?? view.tasks[0]?.id ?? null);
   const [reply, setReply] = useState('');
   const feed = useRef<HTMLDivElement>(null);
@@ -389,35 +551,37 @@ function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string,
     fetch(`${API}/task/${open}/log`).then((r) => r.json()).then((entries) => setLogs((l) => ({ ...l, [open]: entries }))).catch(() => {});
   }, [open]);
   useEffect(() => { if (feed.current) feed.current.scrollTop = feed.current.scrollHeight; }, [logs, open]);
-  if (!view.tasks.length) return <div class="empty">Nothing has been sent to an agent yet.<br />Comments you send run one at a time in this repository while you keep reviewing.</div>;
+  if (!view.tasks.length) return <div class="empty"><span class="badge"><Icon name="spark" size={18} /></span><b>No agent runs yet</b><span>Send a page's comments to an agent. It works in this repository, one task at a time, while you keep reviewing.</span></div>;
   return (
     <div class="scroll">
-      <div class="warnbox">Agents edit the same files your dev server is showing, so pages may hot reload while you review.</div>
-      {view.tasks.map((t) => {
-        const isOpen = open === t.id;
-        return <div class="card">
-          <div class="top" style="cursor:pointer" onClick={() => setOpen(isOpen ? null : t.id)}>
-            <span class={'chip ' + t.status}>{{ queued: 'queued', running: 'working', needs_reply: 'has a question', done: 'done, check it', failed: 'failed', cancelled: 'cancelled' }[t.status]}</span>
-            <b style="flex:1;font:12px ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis">{t.route}</b>
-            <span class="meta" style="margin:0">{AGENT_LABEL[t.agent]} · {t.commentIds.length}</span>
-          </div>
-          {isOpen && <>
-            {t.question && t.status === 'needs_reply' && <div class="warnbox" style="margin:8px 0">{t.question}</div>}
-            {t.summary && t.status !== 'needs_reply' && <p>{t.summary}</p>}
-            {!!t.files?.length && <div class="meta">Changed: {t.files.join(', ')}</div>}
-            <div class="feed" ref={feed}>{(logs[t.id] ?? []).map((e) => <div class={e.kind}>{e.kind === 'tool' ? '› ' : e.kind === 'you' ? 'you: ' : ''}{e.text}</div>)}{!(logs[t.id] ?? []).length && <div class="tool">No output yet.</div>}</div>
-            {['needs_reply', 'done', 'failed', 'cancelled'].includes(t.status) && <form style="display:flex;gap:6px;margin-top:8px" onSubmit={(e) => { e.preventDefault(); if (!reply.trim()) return; act(post('/task/reply', { taskId: t.id, text: reply.trim() })); setReply(''); }}>
-              <input type="text" value={reply} onInput={(e) => setReply((e.target as HTMLInputElement).value)} placeholder={t.status === 'needs_reply' ? 'Answer the question' : 'Follow up with this agent'} aria-label="Message to agent" />
-              <button class="primary" type="submit" style="flex:none">Send</button>
-            </form>}
-            <div class="acts">
-              {['queued', 'running'].includes(t.status) && <button onClick={() => act(post('/task/cancel', { taskId: t.id }))}>Cancel</button>}
-              {['failed', 'cancelled'].includes(t.status) && <button onClick={() => act(post('/task/retry', { taskId: t.id }))}>Retry</button>}
-              {t.status === 'done' && <button onClick={() => location.assign(view.pages.find((p) => p.route === t.route)?.example ?? t.route)}>Open page to check</button>}
-            </div>
-          </>}
-        </div>;
-      })}
+      <div class="note plain"><Icon name="alert" size={15} /><span>Agents edit the files your dev server is showing, so a page can reload while you look at it.</span></div>
+      <div class="list">
+        {view.tasks.map((t) => {
+          const isOpen = open === t.id;
+          return <div class="card">
+            <button class="ghost" style="width:100%;height:auto;padding:0;gap:8px;justify-content:flex-start;border-radius:8px;background:none" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : t.id)}>
+              <span class={'chip ' + t.status}>{TASK_LABEL[t.status]}</span>
+              <span class="mono" style="flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;color:var(--ink)">{t.route}</span>
+              <span class="meta" style="margin:0">{AGENT_LABEL[t.agent]} · {t.commentIds.length}</span>
+            </button>
+            {isOpen && <>
+              {t.question && t.status === 'needs_reply' && <div class="note"><Icon name="alert" size={15} /><span>{t.question}</span></div>}
+              {t.summary && t.status !== 'needs_reply' && <p style="margin-top:8px">{t.summary}</p>}
+              {!!t.files?.length && <div class="meta">Changed: {t.files.join(', ')}</div>}
+              <div class="feed" ref={feed}>{(logs[t.id] ?? []).map((e) => <div class={e.kind}>{e.kind === 'tool' ? '› ' : e.kind === 'you' ? 'you: ' : ''}{e.text}</div>)}{!(logs[t.id] ?? []).length && <div class="tool">No output yet.</div>}</div>
+              {['needs_reply', 'done', 'failed', 'cancelled'].includes(t.status) && <form style="display:flex;gap:6px;margin-top:10px" onSubmit={(e) => { e.preventDefault(); if (!reply.trim()) return; void act(post('/task/reply', { taskId: t.id, text: reply.trim() })); setReply(''); }}>
+                <input type="text" style="border-radius:999px;height:32px" value={reply} onInput={(e) => setReply((e.target as HTMLInputElement).value)} placeholder={t.status === 'needs_reply' ? 'Answer the question' : 'Follow up with this agent'} aria-label="Message to the agent" />
+                <button class="primary icon" type="submit" aria-label="Send" disabled={!reply.trim()}><Icon name="send" size={14} /></button>
+              </form>}
+              <div class="acts">
+                {['queued', 'running'].includes(t.status) && <button class="sm" onClick={() => act(post('/task/cancel', { taskId: t.id }))}>Cancel</button>}
+                {['failed', 'cancelled'].includes(t.status) && <button class="sm" onClick={() => act(post('/task/retry', { taskId: t.id }))}>Run again</button>}
+                {t.status === 'done' && <button class="sm" onClick={() => location.assign(view.pages.find((p) => p.route === t.route)?.example ?? t.route)}>Open the page to check<Icon name="arrow" size={14} /></button>}
+              </div>
+            </>}
+          </div>;
+        })}
+      </div>
     </div>
   );
 }
@@ -427,9 +591,13 @@ if (window.top === window && !document.querySelector('pagepass-root')) {
   const shadow = host.attachShadow({ mode: 'open' });
   const style = document.createElement('style');
   style.textContent = CSS_TEXT;
+  const fonts = document.createElement('style');
+  fonts.textContent = FONT_FACES;
   const mount = document.createElement('div');
   shadow.append(style, mount);
-  const attach = () => { document.documentElement.appendChild(host); render(<App host={host} />, mount); };
+  // The font rules sit beside the shadow root, as a child of our own element, so the app's <head> is left alone.
+  host.appendChild(fonts);
+  const attach = () => { document.documentElement.appendChild(host); render(<App host={host} mount={mount} />, mount); };
   if (document.body) attach(); else addEventListener('DOMContentLoaded', attach);
   // Frameworks that replace <body> on navigation can drop the host; put it back.
   setInterval(() => { if (!host.isConnected) document.documentElement.appendChild(host); }, 1000);

@@ -6,6 +6,9 @@ export type TaskStatus = 'queued' | 'running' | 'needs_reply' | 'done' | 'failed
 export type AgentName = 'claude' | 'codex';
 export const CATEGORIES = ['visual', 'layout', 'content', 'interaction', 'bug'] as const;
 export type Category = (typeof CATEGORIES)[number];
+/** Screen widths a page can be checked at. A page is checked at the width the browser has when you set its status. */
+export type Size = 'desktop' | 'phone';
+export const sizeOf = (width: number): Size => (width < 640 ? 'phone' : 'desktop');
 
 export interface InventoryPage {
   route: string;        // route template, for example /guilds/[guildId]
@@ -36,8 +39,8 @@ export interface Revision {
 
 interface Base { id: string; ts: string; author: string }
 export type Event = Base & (
-  | { type: 'session.start'; sessionId: string; goal: string; scope: string | null }
-  | { type: 'page.status'; route: string; status: PageStatus; note?: string; revision: Revision }
+  | { type: 'session.start'; sessionId: string; goal: string; scope: string | null; sizes?: Size[] }
+  | { type: 'page.status'; route: string; status: PageStatus; note?: string; revision: Revision; viewport?: { w: number; h: number } }
   | { type: 'page.example'; route: string; url: string }
   | { type: 'page.add'; route: string; group?: string }
   | { type: 'comment.add'; commentId: string; route: string; url: string; text: string; category: Category;
@@ -51,17 +54,19 @@ export type Event = Base & (
 );
 export type EventInput = Event extends infer E ? (E extends Event ? Omit<E, 'id' | 'ts' | 'author'> : never) : never;
 
-export interface PageState { status: PageStatus; by?: string; at?: string; note?: string; revision?: Revision; example?: string }
+export interface PageState { status: PageStatus; by?: string; at?: string; note?: string; revision?: Revision; example?: string;
+  sizes?: Partial<Record<Size, Revision>> } // widths the current status was set at, each with the source it was set against
 export interface Comment {
   id: string; route: string; url: string; text: string; category: Category; anchor: Anchor | null;
   selectedText?: string; replacement?: string; author: string; at: string; status: CommentStatus;
   replies: { text: string; by: string; at: string }[]; taskId?: string;
+  shots?: { before?: number; after?: number }; // set by the server: when each local screenshot was taken
 }
 export interface Task {
   id: string; route: string; commentIds: string[]; agent: AgentName; status: TaskStatus; by: string; at: string;
   summary?: string; question?: string; files?: string[]; agentSession?: string;
 }
-export interface Session { id: string; goal: string; scope: string | null; by: string; at: string }
+export interface Session { id: string; goal: string; scope: string | null; sizes: Size[]; by: string; at: string }
 export interface State {
   session: Session | null;
   pages: Record<string, PageState>;
@@ -80,8 +85,16 @@ export function fold(events: Event[]): State {
     if (seen.has(e.id)) continue; // a duplicate import must not apply twice
     seen.add(e.id);
     switch (e.type) {
-      case 'session.start': s.session = { id: e.sessionId, goal: e.goal, scope: e.scope, by: e.author, at: e.ts }; break;
-      case 'page.status': Object.assign(page(e.route), { status: e.status, by: e.author, at: e.ts, note: e.note, revision: e.revision }); break;
+      case 'session.start': s.session = { id: e.sessionId, goal: e.goal, scope: e.scope, sizes: e.sizes ?? [], by: e.author, at: e.ts }; break;
+      case 'page.status': {
+        const p = page(e.route);
+        const decided = e.status === 'reviewed' || e.status === 'approved' || e.status === 'changes';
+        // A different decision starts over; the same decision at another width adds that width.
+        const sizes = decided && p.status === e.status ? { ...p.sizes } : {};
+        if (decided && e.viewport) sizes[sizeOf(e.viewport.w)] = e.revision;
+        Object.assign(p, { status: e.status, by: e.author, at: e.ts, note: e.note, revision: e.revision, sizes });
+        break;
+      }
       case 'page.example': page(e.route).example = e.url; break;
       case 'page.add': if (!s.manualPages.some((p) => p.route === e.route)) s.manualPages.push({ route: e.route, group: e.group }); break;
       case 'comment.add':
@@ -116,16 +129,18 @@ export interface PageView extends InventoryPage {
   status: PageStatus; by?: string; at?: string; note?: string; example?: string;
   stale: Stale | null;      // set when the source changed after the last review decision
   openComments: number; toVerify: number; inScope: boolean;
+  sizes: Size[];            // widths with a current decision
+  missing: Size[];          // widths the goal asks for that have none
 }
 export interface Coverage { required: number; reviewed: number; approved: number; changes: number; blocked: number;
-  stale: number; unreviewed: number; excluded: number; openComments: number; toVerify: number }
+  stale: number; partial: number; unreviewed: number; excluded: number; openComments: number; toVerify: number }
 
 /**
- * Coverage counts only current human decisions. A stale approval or a blocked page stays in the
- * required total and does not count as reviewed.
+ * Coverage counts only current human decisions. A stale approval, a blocked page, or a page not yet
+ * checked at every width the goal asks for stays in the required total and does not count as reviewed.
  */
 export function coverage(pages: PageView[]): Coverage {
-  const c: Coverage = { required: 0, reviewed: 0, approved: 0, changes: 0, blocked: 0, stale: 0, unreviewed: 0, excluded: 0, openComments: 0, toVerify: 0 };
+  const c: Coverage = { required: 0, reviewed: 0, approved: 0, changes: 0, blocked: 0, stale: 0, partial: 0, unreviewed: 0, excluded: 0, openComments: 0, toVerify: 0 };
   for (const p of pages) {
     if (!p.inScope) continue;
     if (p.status === 'out_of_scope') { c.excluded++; continue; }
@@ -135,6 +150,7 @@ export function coverage(pages: PageView[]): Coverage {
     if (p.status === 'blocked') { c.blocked++; continue; }
     if (p.status === 'unreviewed') { c.unreviewed++; continue; }
     if (p.stale) { c.stale++; continue; }
+    if (p.missing.length) { c.partial++; continue; }
     c.reviewed++;
     if (p.status === 'approved') c.approved++;
     if (p.status === 'changes') c.changes++;

@@ -1,6 +1,6 @@
 {
   "name": "pagepass",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Review every page of a running web app, leave comments on real elements, and hand them to Claude Code or Codex.",
   "type": "module",
   "license": "MIT",
@@ -25,8 +25,12 @@
     "next-list": "^2.0.0"
   },
   "devDependencies": {
+    "@fontsource-variable/geist-mono": "^6.0.1",
+    "@fontsource-variable/inter": "^6.0.1",
     "@types/node": "^26.6.12",
+    "axe-core": "^4.14.1",
     "esbuild": "^0.28.2",
+    "modern-screenshot": "^4.7.0",
     "preact": "^11.3.0",
     "typescript": "^7.1.2",
     "vitest": "^4.1.12"

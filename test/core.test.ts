@@ -7,6 +7,8 @@ import { coverage, fold, matchRoute, type Event, type PageView } from '../src/sh
 import { Closures, changedPaths, revisionFor, staleness } from '../src/server/repo';
 import { injector } from '../src/server/proxy';
 import { buildPrompt, parseLine } from '../src/server/agents';
+import { callTool } from '../src/server/mcp';
+import { Store } from '../src/server/store';
 
 const ev = (n: number, author: string, rest: object) => ({ id: `e${n}`, ts: `2026-01-01T00:00:${String(n).padStart(2, '0')}Z`, author, ...rest }) as Event;
 const rev = { commit: 'abc', branch: 'main', dirty: {} };
@@ -42,7 +44,7 @@ describe('fold', () => {
 });
 
 describe('coverage', () => {
-  const p = (status: PageView['status'], extra: Partial<PageView> = {}): PageView => ({ route: '/' + Math.random(), file: 'x', group: 'g', dynamic: false, source: 'scan', status, stale: null, openComments: 0, toVerify: 0, inScope: true, ...extra });
+  const p = (status: PageView['status'], extra: Partial<PageView> = {}): PageView => ({ route: '/' + Math.random(), file: 'x', group: 'g', dynamic: false, source: 'scan', status, stale: null, openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [], ...extra });
   it('matches the worked example: 12 known, 2 excluded, 10 required', () => {
     const pages = [p('out_of_scope'), p('out_of_scope'), p('approved'), p('approved'), p('approved'), p('approved'),
       p('changes'), p('changes'), p('approved', { stale: { files: ['a.tsx'] } }), p('blocked'), p('unreviewed'), p('unreviewed')];
@@ -113,5 +115,59 @@ describe('agents', () => {
       .toMatchObject({ session: 's1', entries: [{ kind: 'text', text: 'Looking' }, { kind: 'tool', text: 'Edit a.tsx' }] });
     expect(parseLine('claude', JSON.stringify({ type: 'result', session_id: 's1', result: 'Done', is_error: false }))).toMatchObject({ final: 'Done', failed: false });
     expect(parseLine('claude', 'not json').entries[0].kind).toBe('raw');
+  });
+});
+
+describe('screen widths', () => {
+  const status = (id: string, ts: string, s: 'approved' | 'changes' | 'unreviewed', w: number): Event =>
+    ({ id, ts, author: 'ana', type: 'page.status', route: '/', status: s, revision: rev, viewport: { w, h: 800 } });
+  it('adds a width when the same decision is repeated at another width', () => {
+    const s = fold([status('1', '2026-01-01T00:00:00Z', 'approved', 1440), status('2', '2026-01-01T00:01:00Z', 'approved', 390)]);
+    expect(Object.keys(s.pages['/'].sizes ?? {}).sort()).toEqual(['desktop', 'phone']);
+  });
+  it('starts over when the decision changes, and clears on reset', () => {
+    const changed = fold([status('1', '2026-01-01T00:00:00Z', 'approved', 1440), status('2', '2026-01-01T00:01:00Z', 'changes', 390)]);
+    expect(Object.keys(changed.pages['/'].sizes ?? {})).toEqual(['phone']);
+    const reset = fold([status('1', '2026-01-01T00:00:00Z', 'approved', 1440), status('2', '2026-01-01T00:01:00Z', 'unreviewed', 1440)]);
+    expect(reset.pages['/'].sizes).toEqual({});
+  });
+  it('does not count a page as reviewed until every width the goal asks for is done', () => {
+    const base = { file: 'x', group: 'g', dynamic: false, source: 'scan' as const, stale: null, openComments: 0, toVerify: 0, inScope: true };
+    const c = coverage([
+      { ...base, route: '/a', status: 'approved', sizes: ['desktop'], missing: ['phone'] },
+      { ...base, route: '/b', status: 'approved', sizes: ['desktop', 'phone'], missing: [] },
+    ]);
+    expect(c).toMatchObject({ required: 2, reviewed: 1, approved: 1, partial: 1 });
+  });
+});
+
+describe('MCP tools', () => {
+  const setup = () => {
+    const store = new Store(mkdtempSync(join(tmpdir(), 'pagepass-mcp-')), 'ana');
+    store.append({ type: 'comment.add', commentId: 'c1', route: '/pricing', url: '/pricing', text: 'Make the price bigger', category: 'visual', anchor: null, revision: { commit: null, branch: null, dirty: {} } });
+    return store;
+  };
+  it('lists comments that are waiting for a fix', () => {
+    const out = callTool(setup(), 'list_feedback', {});
+    expect(out).toContain('[c1] /pricing');
+    expect(out).toContain('Make the price bigger');
+  });
+  it('lets an agent claim a fix but never verify it', () => {
+    const store = setup();
+    callTool(store, 'mark_implemented', { comment_ids: ['c1'], summary: 'Raised the font size in pricing/page.tsx' });
+    const c = fold(store.events()).comments.c1;
+    expect(c.status).toBe('implemented');
+    expect(c.replies[0]).toMatchObject({ by: 'agent', text: 'Raised the font size in pricing/page.tsx' });
+    expect(callTool(store, 'list_feedback', {})).toBe('No comments match.');
+  });
+  it('keeps events written in the same millisecond in the order they were written', () => {
+    const store = setup();
+    for (let i = 0; i < 50; i++) store.append({ type: 'comment.edit', commentId: 'c1', text: `v${i}` });
+    expect(fold(store.events()).comments.c1.text).toBe('v49');
+  });
+  it('rejects ids it does not know and tools it does not have', () => {
+    const store = setup();
+    expect(() => callTool(store, 'mark_implemented', { comment_ids: ['nope'], summary: 'x' })).toThrow(/comment ids/);
+    expect(() => callTool(store, 'mark_verified', {})).toThrow(/Unknown tool/);
   });
 });

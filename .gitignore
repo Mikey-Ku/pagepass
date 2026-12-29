@@ -1,3 +1,7 @@
 node_modules
 dist
-.pagepass/local
+.next
+next-env.d.ts
+tsconfig.tsbuildinfo
+# review data from trying pagepass on the demo app
+.pagepass

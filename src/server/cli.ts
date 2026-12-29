@@ -1,24 +1,29 @@
 import http from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, watch } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
-import { coverage, fold, newId, type AgentName, type EventInput, type InventoryPage, type PageView, type State } from '../shared';
+import { coverage, fold, newId, type AgentName, type EventInput, type InventoryPage, type PageView, type Revision, type Size, type State } from '../shared';
 import { Store, excludeLocally } from './store';
 import { Closures, changedPaths, git, revisionFor, scanPages, staleness } from './repo';
 import { createProxy, PREFIX } from './proxy';
 import { available, buildPrompt, run, type LogEntry } from './agents';
 import { exportMarkdown } from './export';
+import { runMcp } from './mcp';
+
+const VERSION = '0.2.0';
 
 const HELP = `pagepass: review every page of a running web app and hand the feedback to a coding agent
 
 Usage: pagepass [options]        run inside your app's repository, with its dev server already running
+       pagepass mcp [options]    let a coding agent you already have open read the review (MCP over stdio)
 
   --url <url>      where the app runs            (default http://localhost:3000)
   --port <n>       where to open the review      (default 4400)
   --dir <path>     the app folder, where app/ is  (default: current directory)
   --name <name>    your name on comments         (default: git user.name)
   --private        keep .pagepass out of git status on this machine (.git/info/exclude)
+  --no-shots       do not take before and after screenshots of commented elements
   --export         print the review as Markdown and exit
   -h, --help
 `;
@@ -28,7 +33,8 @@ function parseArgs(argv: string[]) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') o.help = true;
-    else if (a === '--private' || a === '--export') o[a.slice(2)] = true;
+    else if (a === 'mcp' && i === 0) o.mcp = true;
+    else if (a === '--private' || a === '--export' || a === '--no-shots') o[a.slice(2)] = true;
     else if (a.startsWith('--') && argv[i + 1] !== undefined) o[a.slice(2)] = argv[++i];
     else { console.error(`Unknown option: ${a}\n\n${HELP}`); process.exit(2); }
   }
@@ -50,7 +56,10 @@ const author = String(args.name ?? git(root, ['config', 'user.name']) ?? process
 if (args.private) excludeLocally(root);
 const store = new Store(root, author);
 
-const rescan = () => scanPages(appRoot, appPrefix);
+const mcp = !!args.mcp;
+const shots = !args['no-shots'];
+// The MCP server only reads and writes review history; it never needs the page list.
+const rescan = (): ReturnType<typeof scanPages> => (mcp ? { pages: [], appDir: null } : scanPages(appRoot, appPrefix));
 const freshClosures = () => new Closures(root, scan.appDir, appRoot);
 let scan = rescan();
 let closures = freshClosures();
@@ -73,7 +82,11 @@ function view() {
     const ps = state.pages[p.route] ?? { status: 'unreviewed' as const };
     const cs = Object.values(state.comments).filter((c) => c.route === p.route);
     const decided = ps.status !== 'unreviewed' && ps.status !== 'out_of_scope' && ps.status !== 'blocked';
+    // A width only counts while the source it was checked against is unchanged.
+    const sizes = decided ? (Object.entries(ps.sizes ?? {}) as [Size, Revision][])
+      .filter(([, rev]) => !p.file || !staleness(root, rev, closures.of(p.file), hash, diffCache)).map(([k]) => k) : [];
     return {
+      sizes, missing: decided ? (state.session?.sizes ?? []).filter((x) => !sizes.includes(x)) : [],
       ...p, status: ps.status, by: ps.by, at: ps.at, note: ps.note, example: ps.example,
       stale: decided && p.file ? staleness(root, ps.revision, closures.of(p.file), hash, diffCache) : null,
       openComments: cs.filter((c) => ['open', 'queued', 'reopened'].includes(c.status)).length,
@@ -82,9 +95,10 @@ function view() {
     };
   });
   return {
-    project: { name: (appPrefix ? `${root.split('/').pop()}/${appPrefix}` : root.split('/').pop()), root, target: target.origin, branch: git(root, ['rev-parse', '--abbrev-ref', 'HEAD']), scanError: scan.error },
+    project: { name: (appPrefix ? `${root.split('/').pop()}/${appPrefix}` : root.split('/').pop()), root, target: target.origin, branch: git(root, ['rev-parse', '--abbrev-ref', 'HEAD']), scanError: scan.error, shots },
     me: author, agents, session: state.session, pages, coverage: coverage(pages),
-    comments: Object.values(state.comments), tasks: Object.values(state.tasks).sort((a, b) => (a.at < b.at ? 1 : -1)),
+    comments: Object.values(state.comments).map((c) => ({ ...c, shots: { before: store.shotTime(c.id, 'before'), after: store.shotTime(c.id, 'after') } })),
+    tasks: Object.values(state.tasks).sort((a, b) => (a.at < b.at ? 1 : -1)),
   };
 }
 
@@ -161,6 +175,18 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
     res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(readFileSync(join(here, 'client.js')));
   }
+  const font = /^\/fonts\/(sans|mono)\.woff2$/.exec(path);
+  if (req.method === 'GET' && font) {
+    res.writeHead(200, { 'content-type': 'font/woff2', 'cache-control': 'max-age=86400' });
+    return res.end(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fonts', `${font[1]}.woff2`)));
+  }
+  const shot = /^\/api\/shot\/([\w-]+)\/(before|after)$/.exec(path);
+  if (req.method === 'GET' && shot) {
+    const file = store.shotPath(shot[1], shot[2] as 'before' | 'after');
+    if (!existsSync(file)) return json(res, 404, { error: 'no screenshot' });
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' });
+    return res.end(readFileSync(file));
+  }
   if (req.method === 'GET' && path === '/api/state') return json(res, 200, view());
   if (req.method === 'GET' && path === '/api/stream') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
@@ -188,8 +214,15 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
       const file = scan.pages.find((p) => p.route === b.route)?.file;
       b.revision = revisionFor(root, file ? closures.of(file) : [], (f) => closures.hash(f));
     }
+    if (b.type === 'comment.status' && b.status === 'reopened') store.dropShot(String(b.commentId), 'after'); // the next fix gets a new picture
     delete b.id; delete b.ts; delete b.author;
     record(b);
+  } else if (path === '/api/shot') {
+    const kind = b.kind === 'after' ? 'after' : 'before';
+    const data = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(b.data ?? ''));
+    if (!shots) return json(res, 403, { error: 'screenshots are turned off' });
+    if (!data || !/^[\w-]+$/.test(String(b.commentId)) || !fold(store.events()).comments[b.commentId]) return json(res, 400, { error: 'not a screenshot of a known comment' });
+    store.saveShot(b.commentId, kind, Buffer.from(data[1], 'base64'));
   } else if (path === '/api/task') {
     const state = fold(store.events());
     const ids: string[] = (b.commentIds ?? []).filter((id: string) => state.comments[id]);
@@ -209,7 +242,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
       pendingReplies.set(t.id, String(b.text));
       log(t.id, { kind: 'you', text: String(b.text) });
     }
-    for (const id of t.commentIds) record({ type: 'comment.status', commentId: id, status: 'queued' });
+    for (const id of t.commentIds) { record({ type: 'comment.status', commentId: id, status: 'queued' }); store.dropShot(id, 'after'); }
     record({ type: 'task.status', taskId: t.id, status: 'queued' });
     void pump();
   } else if (path === '/api/task/cancel') {
@@ -228,6 +261,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
 
 // ---- start --------------------------------------------------------------------------------------------------
 if (args.export) { process.stdout.write(exportMarkdown(view())); process.exit(0); }
+if (mcp) runMcp(store, VERSION);
 
 const proxy = createProxy(target, () => self);
 const server = http.createServer((req, res) => {
@@ -239,6 +273,7 @@ const server = http.createServer((req, res) => {
 server.on('upgrade', proxy.upgrade);
 server.on('error', (e: any) => { console.error(e.code === 'EADDRINUSE' ? `Port ${port} is in use. Try --port ${port + 1}.` : e.message); process.exit(1); });
 
+if (!mcp) {
 recoverInterrupted();
 server.listen(port, '127.0.0.1', () => {
   agents.claude = available('claude');
@@ -254,4 +289,8 @@ server.listen(port, '127.0.0.1', () => {
 });
 // Reload the page list when the reviewer comes back after files changed.
 setInterval(() => { const n = rescan(); if (JSON.stringify(n.pages) !== JSON.stringify(scan.pages)) { scan = n; closures = freshClosures(); changed(); } }, 15000).unref();
+// History can change from outside this process: a git pull, or an agent writing through `pagepass mcp`.
+let nudge: NodeJS.Timeout | undefined;
+try { watch(store.eventsDir, () => { clearTimeout(nudge); nudge = setTimeout(changed, 150); }).unref(); } catch { /* no file watching here: the page still updates on its own actions */ }
 process.on('SIGINT', () => { stopRunning(); process.exit(0); });
+}
