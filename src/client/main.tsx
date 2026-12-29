@@ -358,8 +358,13 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
   const [q, setQ] = useState('');
   const [editing, setEditing] = useState(false);
   const [folds, setFolds] = useState<Record<string, boolean>>({});
-  const cur = useRef<HTMLButtonElement>(null);
-  useEffect(() => { cur.current?.scrollIntoView({ block: 'nearest' }); }, [route]);
+  const here = view.pages.find((p) => p.route === route)?.group;
+  const listEl = useRef<HTMLDivElement>(null);
+  // Keep the page you are on in the middle of the list, so the pages around it are in view. Only the list scrolls.
+  useEffect(() => {
+    const box = listEl.current, row = box?.querySelector<HTMLElement>('.row.cur');
+    if (box && row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 2 + row.offsetHeight / 2;
+  }, [route, here]);
   const [goal, setGoal] = useState(view.session?.goal ?? '');
   const [scope, setScope] = useState(view.session?.scope ?? '');
   const [phone, setPhone] = useState(view.session?.sizes.includes('phone') ?? false);
@@ -373,9 +378,8 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
   const count = (g: string) => inScope.filter((p) => p.group === g).length;
   const folders = groups.filter((g) => count(g) > 1);
   const lone = list.filter((p) => count(p.group) <= 1);
-  const here = view.pages.find((p) => p.route === route)?.group;
   const narrowed = filter !== 'all' || !!q.trim();
-  const row = (p: PageView, label: string, inner = false) => <button ref={p.route === route ? cur : undefined} class={'row' + (inner ? ' in' : '') + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${p.route}\n${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
+  const row = (p: PageView, label: string, inner = false) => <button class={'row' + (inner ? ' in' : '') + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${p.route}\n${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
     <span class={'dot ' + dotOf(p)} />
     <span class="r">{label}</span>
     {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : open(p).length ? <span class="n">{open(p).length} state{open(p).length === 1 ? '' : 's'}</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
@@ -445,7 +449,7 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
             {{ all: 'All', todo: 'To do', stale: 'Changed', feedback: 'Feedback' }[f]} <span class="ct">{inScope.filter(tests[f]).length}</span></button>)}
         </div>
       </div>
-      <div class="scroll">
+      <div class="scroll" ref={listEl}>
         {lone.length > 0 && <section>{lone.map((p) => row(p, p.route))}</section>}
         {folders.map((g) => {
           const rows = list.filter((p) => p.group === g);
