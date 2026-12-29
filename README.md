@@ -2,7 +2,7 @@
 
 **Review every page of a running web app, leave comments on the real elements, and hand them to Claude Code while you keep reviewing.**
 
-Status: early, and not on npm yet. Tried by one person on two Next.js 16 apps: the small demo in `examples/demo` and one private app. Nobody has timed a review with and without it yet; what has been measured is its cost, below. Codex support is written but has never been run. See [Limits](#limits).
+Status: early, and not on npm yet. Tried by one person on two Next.js 16 apps: the small demo in `examples/demo` and one private app. What has been measured is what it costs to run, below. Codex support is written but has never been run. See [Limits](#limits).
 
 ![pagepass on the demo app: page list with review progress on the left, a comment with before and after pictures and a list of page states on the right, and the review bar at the bottom](docs/review.png)
 
