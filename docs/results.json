@@ -1,0 +1,34 @@
+{
+  "measuredAt": "2026-12-29T09:37:59.434Z",
+  "node": "v25.8.2",
+  "command": "node scripts/measure.mjs",
+  "proxy": {
+    "requests": 200,
+    "pages": [
+      "/",
+      "/catalog",
+      "/events",
+      "/account",
+      "/catalog/tide-tables"
+    ],
+    "app": "examples/demo under `next dev`, same machine",
+    "directMs": {
+      "median": 9.2,
+      "p95": 12.6
+    },
+    "throughPagepassMs": {
+      "median": 9.3,
+      "p95": 13.1
+    },
+    "addedMedianMs": 0.1
+  },
+  "clientScript": {
+    "bytes": 96912,
+    "gzipBytes": 32771
+  },
+  "discovery": {
+    "app": "examples/demo",
+    "pageFilesOnDisk": 5,
+    "pagesFound": 5
+  }
+}

@@ -2,11 +2,21 @@
 
 **Review every page of a running web app, leave comments on the real elements, and hand them to Claude Code while you keep reviewing.**
 
-Status: early, and not on npm yet. Tried by one person on two Next.js 16 apps: the small demo in `examples/demo` and one private app. There is no measured result to report: this is a tool, and nobody has timed a review with and without it. Codex support is written but has never been run. See [Limits](#limits).
+Status: early, and not on npm yet. Tried by one person on two Next.js 16 apps: the small demo in `examples/demo` and one private app. Nobody has timed a review with and without it yet; what has been measured is its cost, below. Codex support is written but has never been run. See [Limits](#limits).
 
 ![pagepass on the demo app: page list with review progress on the left, a comment with before and after pictures and a list of page states on the right, and the review bar at the bottom](docs/review.png)
 
 The picture shows the demo app after Claude Code fixed one comment on the events page. The fix is waiting for a person to click "Looks right", and the page still has one state to check, so it does not count as reviewed yet.
+
+## What it costs to run
+
+Measured on the demo app on one laptop by `node scripts/measure.mjs`, which writes [docs/results.md](docs/results.md).
+
+| What | Result | Compared with | Sample |
+|---|---|---|---|
+| Page request through pagepass, median | 9.3 ms | 9.2 ms straight to the dev server | 200 requests each, 5 pages |
+| Script added to each page | 94.6 kB (32.0 kB gzipped) | 0 without pagepass | 1 file |
+| Pages found by the scan | 5 | 5 page files on disk | 1 app |
 
 ## What it does
 
@@ -157,6 +167,7 @@ src/shared.ts        event types, state rebuild, coverage counts, route matching
 src/server/          cli (proxy, API, agent queue), repo (pages, change detection), agents, isolate, mcp, store, export
 src/client/          the review bar: main, styles, icons, element anchors, screenshots
 examples/demo/       a small Next.js app to try it on
+scripts/measure.mjs  writes docs/results.json and docs/results.md
 test/                unit tests
 ```
 
