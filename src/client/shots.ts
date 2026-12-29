@@ -28,8 +28,10 @@ function backgroundOf(el: Element): string {
  * from the page's own DOM, so it needs no screen-recording permission and nothing leaves the machine.
  * Returns null when the element is too large, hidden, or the page cannot be drawn in time.
  */
-export async function capture(el: Element): Promise<string | null> {
-  const frame = frameFor(el), fr = frame.getBoundingClientRect(), er = el.getBoundingClientRect();
+export async function capture(el: Element, area?: { x: number; y: number; w: number; h: number }): Promise<string | null> {
+  const frame = frameFor(el), fr = frame.getBoundingClientRect();
+  // With an area, the outline goes round the area instead of the element that holds it.
+  const er = area ? { left: area.x, top: area.y, width: area.w, height: area.h } : el.getBoundingClientRect();
   if (fr.width < 4 || fr.height < 4 || fr.width * fr.height > MAX_AREA) return null;
   const scale = Math.min(1.5, 960 / fr.width);
   try {
@@ -49,7 +51,7 @@ export async function capture(el: Element): Promise<string | null> {
     const ctx = out.getContext('2d');
     if (!ctx) return null;
     ctx.drawImage(canvas, -x * k, -y * k);
-    if (frame !== el) {
+    if (frame !== el || area) {
       ctx.strokeStyle = '#2f6bff'; ctx.lineWidth = Math.max(2, 2 * k);
       ctx.strokeRect((er.left - fr.left - x) * k, (er.top - fr.top - y) * k, er.width * k, er.height * k);
     }

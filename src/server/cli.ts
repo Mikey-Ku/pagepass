@@ -130,7 +130,8 @@ async function pump() {
   pendingReplies.delete(task.id);
   const comments = task.commentIds.map((id) => state.comments[id]).filter(Boolean);
   const file = scan.pages.find((p) => p.route === task.route)?.file;
-  const prompt = reply ?? buildPrompt({ goal: state.session, route: task.route, file, comments });
+  const pageFiles = Object.fromEntries(scan.pages.filter((p) => p.file).map((p) => [p.route, p.file]));
+  const prompt = reply ?? buildPrompt({ goal: state.session, route: task.route, file, files: pageFiles, comments });
   const before = dirtyFiles();
   const beforeHash = new Map([...before].map((f) => [f, new Closures(root, null).hash(f)]));
   record({ type: 'task.status', taskId: task.id, status: 'running' });

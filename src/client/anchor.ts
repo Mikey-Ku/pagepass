@@ -18,7 +18,7 @@ export function selectorFor(el: Element): string {
     parts.unshift(same.length > 1 ? `${tag}:nth-of-type(${same.indexOf(cur) + 1})` : tag);
     cur = parent;
   }
-  return parts.join(' > ');
+  return parts.join(' > ') || 'body';
 }
 
 // React and Next.js wrappers that sit around every page; naming them would not help find the code.
@@ -35,6 +35,57 @@ function reactComponents(el: Element): string[] {
     if (name && /^[A-Z]/.test(name) && !FRAMEWORK.test(name) && out[out.length - 1] !== name) out.push(name);
   }
   return out;
+}
+
+export interface Box { x: number; y: number; w: number; h: number }
+const frac = (n: number) => Math.round(n * 10000) / 10000;
+
+/** The deepest element that holds the whole box. */
+export function holderOf(b: Box): Element {
+  let el: Element | null = document.elementFromPoint(b.x + b.w / 2, b.y + b.h / 2);
+  for (; el && el !== document.body; el = el.parentElement) {
+    const r = el.getBoundingClientRect();
+    if (r.left <= b.x + 1 && r.top <= b.y + 1 && r.right >= b.x + b.w - 1 && r.bottom >= b.y + b.h - 1) return el;
+  }
+  return document.body;
+}
+
+/** Visible text inside a box, in reading order. */
+function textIn(root: Element, b: Box): string | undefined {
+  const out: string[] = [];
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n && out.join(' ').length < 200; n = w.nextNode()) {
+    const t = (n.textContent ?? '').trim(), p = n.parentElement;
+    if (!t || !p || p.closest('pagepass-root,script,style')) continue;
+    const r = p.getBoundingClientRect();
+    if (r.width && r.right > b.x && r.left < b.x + b.w && r.bottom > b.y && r.top < b.y + b.h) out.push(t);
+  }
+  return clip(out.join(' '), 200);
+}
+
+/** A spot inside an element: where the reviewer clicked, in viewport coordinates. */
+export function describePoint(target: Element, x: number, y: number): Anchor {
+  const el = target === document.documentElement ? document.body : target;
+  const r = el.getBoundingClientRect(), a = describe(el);
+  // On a large container the text that matters is what sits right around the spot.
+  return { ...a, text: undefined, near: el.childElementCount ? textIn(el, { x: x - 140, y: y - 50, w: 280, h: 100 }) : a.text, kind: 'point', at: { x: frac((x - r.left) / (r.width || 1)), y: frac((y - r.top) / (r.height || 1)) } };
+}
+
+/** An area the reviewer dragged, stored against the deepest element that holds all of it. */
+export function describeArea(b: Box): { el: Element; anchor: Anchor } {
+  const el = holderOf(b), r = el.getBoundingClientRect(), a = describe(el);
+  return { el, anchor: { ...a, text: undefined, near: textIn(el, b), kind: 'area',
+    box: { x: frac((b.x - r.left) / (r.width || 1)), y: frac((b.y - r.top) / (r.height || 1)), w: frac(b.w / (r.width || 1)), h: frac(b.h / (r.height || 1)) } } };
+}
+
+/** Where a comment sits right now, in viewport coordinates: the element, or the spot or area inside it. */
+export function place(a: Anchor, changed = false): { el: Element; rect: Box; point?: { x: number; y: number } } | null {
+  const el = locate(a, changed);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (a.kind === 'point' && a.at) return { el, rect: { x: r.left, y: r.top, w: r.width, h: r.height }, point: { x: r.left + a.at.x * r.width, y: r.top + a.at.y * r.height } };
+  if (a.kind === 'area' && a.box) return { el, rect: { x: r.left + a.box.x * r.width, y: r.top + a.box.y * r.height, w: a.box.w * r.width, h: a.box.h * r.height } };
+  return { el, rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
 }
 
 export function describe(el: Element): Anchor {

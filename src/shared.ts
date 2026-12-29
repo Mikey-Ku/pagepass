@@ -29,6 +29,11 @@ export interface Anchor {
   components?: string[]; // nearest React component names, innermost first
   rect?: { x: number; y: number; w: number; h: number };
   viewport?: { w: number; h: number };
+  // A comment can also sit on a spot or an area inside the element. Both are fractions of the element's size, so they survive resizing.
+  kind?: 'point' | 'area';
+  at?: { x: number; y: number };
+  box?: { x: number; y: number; w: number; h: number };
+  near?: string;        // visible text at the spot or inside the area, to help find it in the code
 }
 
 /** What was true about the source when a page status was recorded. */

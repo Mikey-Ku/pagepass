@@ -65,6 +65,17 @@ node /path/to/pagepass/dist/cli.js --url http://localhost:5173 --port 4500
 | `--isolate` | Agents work in a separate copy; you apply their changes |
 | `--export` | Prints the whole review as Markdown and exits |
 
+Press `C` once and comment mode stays on until `Esc`. In it you can:
+
+- click an element to comment on it
+- click open ground (or hold Alt and click) to pin a spot
+- drag to mark an area
+- pick "Whole page" in the blue strip for a note with no pin
+
+Enter saves a comment and Shift+Enter starts a new line. Clicking the next thing saves what you have written.
+
+The "All open" tab lists every waiting comment grouped by page. Tick comments from any number of pages and send them to the agent as one task.
+
 When you write a comment you pick what kind it is (visual, layout, content, interaction, bug); the agent is told the kind. The Feedback button on the bar opens the comments for the current page. Send and Copy are at the bottom of that panel whenever the page has open comments.
 
 Keys: `C` comment, `A` approve this page, `N` next page that needs review, `[` pages panel, `]` comments and agents panel, `Esc` cancel. Keys are ignored while you type in a field.

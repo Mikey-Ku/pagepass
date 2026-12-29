@@ -21,7 +21,8 @@ export function exportMarkdown(v: View): string {
     L.push('');
     for (const x of cs) {
       L.push(`- **${x.status}** (${x.category}) ${x.text} (${x.author})`);
-      if (x.anchor) L.push(`  - element: \`${x.anchor.selector}\`${x.anchor.text ? `, text "${x.anchor.text}"` : ''}${x.anchor.components?.length ? `, component ${x.anchor.components[0]}` : ''}`);
+      if (!x.anchor) L.push('  - about the whole page');
+      if (x.anchor) L.push(`  - ${x.anchor.kind === 'point' ? 'spot in' : x.anchor.kind === 'area' ? 'area in' : 'element:'} \`${x.anchor.selector}\`${x.anchor.text ? `, text "${x.anchor.text}"` : ''}${x.anchor.components?.length ? `, component ${x.anchor.components[0]}` : ''}`);
       if (x.replacement) L.push(`  - replace "${x.selectedText ?? ''}" with "${x.replacement}"`);
       for (const r of x.replies) L.push(`  - ${r.by}: ${r.text}`);
     }

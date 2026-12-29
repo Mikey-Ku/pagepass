@@ -1,7 +1,7 @@
 import { render, type ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { CATEGORIES, matchRoute, sizeOf, type AgentName, type Anchor, type Category, type Comment, type Coverage, type PageStatus, type PageView, type Session, type Size, type Task } from '../shared';
-import { describe, locate } from './anchor';
+import { describe, describeArea, describePoint, locate, place, type Box } from './anchor';
 import { Icon, Ring } from './icons';
 import { capture } from './shots';
 import { CSS_TEXT, FONT_FACES } from './styles';
@@ -12,7 +12,12 @@ interface View {
   pages: PageView[]; coverage: Coverage; comments: Comment[]; tasks: Task[];
 }
 interface LogEntry { kind: string; text: string }
-interface Draft { anchor: Anchor; x: number; y: number; selectedText?: string; shot: Promise<string | null> | null }
+type Kind = 'element' | 'point' | 'area' | 'page';
+interface Draft { kind: Kind; anchor: Anchor | null; x: number; y: number; selectedText?: string; shot: Promise<string | null> | null }
+const KIND_LABEL: Record<Kind, string> = { element: 'element', point: 'spot', area: 'area', page: 'whole page' };
+const kindOf = (a: Anchor | null): Kind => (!a ? 'page' : a.kind ?? 'element');
+// A click on the page background or a large container means a spot, not that whole container.
+const roomy = (el: Element) => { const r = el.getBoundingClientRect(); return el === document.body || el === document.documentElement || (el.childElementCount > 0 && r.width * Math.min(r.height, innerHeight) > innerWidth * innerHeight * 0.45); };
 type Act = (p: Promise<View>) => Promise<void>;
 type Tab = 'page' | 'all' | 'agents';
 
@@ -67,6 +72,10 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
   const [tab, setTab] = useState<Tab>('page');
   const [commenting, setCommenting] = useState(false);
   const [hover, setHover] = useState<Element | null>(null);
+  const [band, setBand] = useState<Box | null>(null);
+  const [added, setAdded] = useState(0);
+  const flush = useRef<(() => void) | null>(null); // saves or drops the comment being written
+  const shotsOn = useRef(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [toast, setToast] = useState('');
   const [logs, setLogs] = useState<Record<string, LogEntry[]>>({});
@@ -123,8 +132,8 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
       if (!locate(c.anchor, true)) continue;
       tried.current.add(c.id);
       setTimeout(async () => {
-        const el = locate(c.anchor!, true);
-        const data = el && await capture(el);
+        const s = place(c.anchor!, true);
+        const data = s && await capture(s.el, c.anchor!.kind === 'area' ? s.rect : undefined);
         if (data) void post('/shot', { commentId: c.id, kind: 'after', data }).then(setView).catch(() => {});
       }, 1500); // let hot reload settle first
     }
@@ -146,41 +155,65 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
     else say(ordered.length ? `${ordered.length} left, all pages with a variable in the address and no example yet.` : 'Nothing left to review in this scope.');
   };
   const approve = () => { void setStatus('approved').then(() => say(`Approved at ${SIZE_LABEL[size]}. Press N for the next page.`)); };
+  const leave = () => { setCommenting(false); setDraft(null); if (added) { setRight(true); setTab('page'); } setAdded(0); };
   const showComment = (id: string) => { setRight(true); setTab('page'); setFlash(id); setTimeout(() => setFlash((f) => (f === id ? null : f)), 1400); };
 
-  // Comment mode: the page must not react to the click that picks an element.
+  // Comment mode stays on until Esc. A click picks an element (or a spot on open ground), a drag marks an area.
+  // The page must not react to any of it.
   useEffect(() => {
-    if (!commenting) { setHover(null); return; }
+    if (!commenting) { setHover(null); setBand(null); return; }
     const ours = (e: Event) => e.composedPath().includes(host);
     const stop = (e: Event) => { if (!ours(e)) { e.preventDefault(); e.stopImmediatePropagation(); } };
-    const move = (e: MouseEvent) => { if (!ours(e)) setHover(e.target as Element); };
-    const pick = (e: MouseEvent) => {
+    const near = (x: number, y: number) => ({ x: Math.max(8, Math.min(x, innerWidth - 356)), y: Math.max(8, Math.min(y + 14, innerHeight - 330)) });
+    let from: { x: number; y: number; el: Element } | null = null, dragged: Box | null = null;
+    const down = (e: PointerEvent) => {
       if (ours(e)) return;
       stop(e);
-      const el = e.target as Element;
-      const sel = String(getSelection() ?? '').trim();
-      setDraft({ anchor: describe(el), x: Math.min(e.clientX, innerWidth - 360), y: Math.min(e.clientY + 14, innerHeight - 330),
-        selectedText: sel ? sel.slice(0, 400) : undefined, shot: view?.project.shots ? capture(el) : null });
-      setCommenting(false);
+      if (e.button !== 0) return;
+      flush.current?.(); // a half-written comment is saved before the next one starts
+      from = { x: e.clientX, y: e.clientY, el: e.target as Element }; dragged = null;
+    };
+    const move = (e: MouseEvent) => {
+      if (from && (Math.abs(e.clientX - from.x) > 6 || Math.abs(e.clientY - from.y) > 6)) {
+        dragged = { x: Math.min(from.x, e.clientX), y: Math.min(from.y, e.clientY), w: Math.abs(e.clientX - from.x), h: Math.abs(e.clientY - from.y) };
+        setBand(dragged); setHover(null);
+      } else if (!from) setHover(ours(e) ? null : (e.target as Element));
+    };
+    const up = (e: MouseEvent) => {
+      if (!from) return;
+      stop(e);
+      const f = from, box = dragged;
+      from = null; dragged = null; setBand(null); setHover(null);
+      const shots = shotsOn.current;
+      if (box && box.w > 10 && box.h > 10) {
+        const { el, anchor } = describeArea(box);
+        setDraft({ kind: 'area', anchor, ...near(box.x + box.w - 340, box.y + box.h), shot: shots ? capture(el, box) : null });
+      } else if (e.altKey || roomy(f.el)) {
+        setDraft({ kind: 'point', anchor: describePoint(f.el, f.x, f.y), ...near(f.x, f.y), shot: shots && !roomy(f.el) ? capture(f.el) : null });
+      } else {
+        const sel = String(getSelection() ?? '').trim();
+        setDraft({ kind: 'element', anchor: describe(f.el), ...near(f.x, f.y), selectedText: sel ? sel.slice(0, 400) : undefined, shot: shots ? capture(f.el) : null });
+      }
     };
     // Some designs put text under a click-through layer; while picking, every element must be hittable.
     const hit = document.createElement('style');
-    hit.textContent = '*:not(pagepass-root){pointer-events:auto!important;cursor:crosshair!important}';
+    hit.textContent = '*:not(pagepass-root){pointer-events:auto!important;cursor:crosshair!important;user-select:none!important}';
     document.head.appendChild(hit);
-    const swallow = ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'submit', 'dblclick'];
-    addEventListener('mousemove', move, true); addEventListener('click', pick, true);
+    // Pointer events drive it: cancelling pointerdown also stops the browser sending the page its mouse events.
+    const swallow = ['click', 'mousedown', 'mouseup', 'submit', 'dblclick', 'contextmenu'];
+    addEventListener('pointermove', move, true); addEventListener('pointerdown', down, true); addEventListener('pointerup', up, true);
     swallow.forEach((n) => addEventListener(n, stop, true));
-    return () => { hit.remove(); removeEventListener('mousemove', move, true); removeEventListener('click', pick, true); swallow.forEach((n) => removeEventListener(n, stop, true)); };
+    return () => { hit.remove(); removeEventListener('pointermove', move, true); removeEventListener('pointerdown', down, true); removeEventListener('pointerup', up, true); swallow.forEach((n) => removeEventListener(n, stop, true)); };
   }, [commenting]);
 
   // Shortcuts are single keys, so they are ignored while typing or when a modifier is held.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { if (zoom || commenting || draft) { setZoom(null); setCommenting(false); setDraft(null); e.stopPropagation(); } return; }
+      if (e.key === 'Escape') { if (zoom) setZoom(null); else if (draft) setDraft(null); else if (commenting) leave(); else return; e.stopPropagation(); return; }
       if (typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
       const run = (f: () => void) => { e.preventDefault(); e.stopImmediatePropagation(); f(); };
-      if (k === 'c') run(() => { setDraft(null); setCommenting((v) => !v); });
+      if (k === 'c') run(() => (commenting ? leave() : setCommenting(true)));
       else if (k === 'n') run(next);
       else if (k === 'a') run(approve);
       else if (k === '[') run(() => setLeft((v) => !v));
@@ -191,6 +224,7 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
   });
 
   if (!view) return null;
+  shotsOn.current = view.project.shots;
   const c = view.coverage;
   const hr = hover?.getBoundingClientRect();
   const waitingAll = view.comments.filter((x) => WAITING.includes(x.status));
@@ -209,36 +243,47 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
             </div>
             <button class="ghost icon" aria-label="Close panel" onClick={() => setRight(false)}><Icon name="x" /></button>
           </header>
-          {tab === 'page' && <Comments view={view} page={page} comments={here} act={act} say={say} flash={flash} zoom={setZoom} startComment={() => { setDraft(null); setCommenting(true); }} />}
-          {tab === 'all' && <AllOpen view={view} comments={waitingAll} route={route} go={go} act={act} say={say} zoom={setZoom} />}
+          {tab === 'page' && <Comments view={view} page={page} comments={here} act={act} say={say} flash={flash} zoom={setZoom} startComment={() => setCommenting(true)} />}
+          {tab === 'all' && <AllOpen view={view} comments={waitingAll} route={route} go={go} act={act} say={say} zoom={setZoom} done={() => setTab('agents')} />}
           {tab === 'agents' && <Agents view={view} logs={logs} setLogs={setLogs} act={act} />}
         </aside>
       )}
 
-      {commenting && <div class="hint" role="status">Click anything on the page to comment on it<kbd>Esc</kbd></div>}
-      {commenting && hr && <><div class="hl" style={{ left: hr.left + 'px', top: hr.top + 'px', width: hr.width + 'px', height: hr.height + 'px' }} />
+      {commenting && <div class="hint" role="status">
+        <span>{draft ? 'Enter saves. Click the next thing to keep going.' : 'Click an element, or drag to mark an area'}</span>
+        {!draft && <button class="sm" onClick={() => setDraft({ kind: 'page', anchor: null, x: Math.max(8, innerWidth / 2 - 170), y: 64, shot: null })}>Whole page</button>}
+        {added > 0 && <span class="ct">{added} added</span>}
+        <button class="sm done" onClick={leave}>Done<kbd>Esc</kbd></button>
+      </div>}
+      {commenting && hr && !roomy(hover!) && <><div class="hl" style={{ left: hr.left + 'px', top: hr.top + 'px', width: hr.width + 'px', height: hr.height + 'px' }} />
         <div class="hltag" style={{ left: hr.left + 'px', top: Math.max(2, hr.top - 24) + 'px' }}>{hover!.tagName.toLowerCase()}</div></>}
+      {band && <div class="hl area" style={{ left: band.x + 'px', top: band.y + 'px', width: band.w + 'px', height: band.h + 'px' }} />}
+      {draft?.anchor && (() => { const s = place(draft.anchor); return s && (s.point
+        ? <div class="spot" style={{ left: s.point.x + 'px', top: s.point.y + 'px' }} />
+        : <div class={'hl held' + (draft.kind === 'area' ? ' area' : '')} style={{ left: s.rect.x + 'px', top: s.rect.y + 'px', width: s.rect.w + 'px', height: s.rect.h + 'px' }} />); })()}
 
       {here.map((cm, i) => {
         if (!cm.anchor || ['verified', 'rejected', 'deferred'].includes(cm.status)) return null;
-        const el = locate(cm.anchor, cm.status === 'implemented');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        if (r.bottom < 0 || r.top > innerHeight || !r.width) return null;
-        return <button class={'pin ' + cm.status} aria-label={`Comment ${i + 1}: ${cm.text}`}
-          style={{ left: Math.min(innerWidth - 28, r.right - 12) + 'px', top: Math.max(2, r.top - 12) + 'px' }}
-          onClick={() => showComment(cm.id)}>{i + 1}</button>;
+        const s = place(cm.anchor, cm.status === 'implemented');
+        if (!s) return null;
+        const r = s.rect;
+        if (!s.point && (r.y + r.h < 0 || r.y > innerHeight || !r.w)) return null;
+        const at = s.point ? { left: s.point.x, top: s.point.y - 24 } : { left: Math.min(innerWidth - 28, r.x + r.w - 12), top: Math.max(2, r.y - 12) };
+        return <>
+          {cm.anchor.kind === 'area' && <div class={'areabox ' + cm.status + (flash === cm.id ? ' lit' : '')} style={{ left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px' }} />}
+          <button class={'pin ' + cm.status} aria-label={`Comment ${i + 1}: ${cm.text}`} style={{ left: at.left + 'px', top: at.top + 'px' }} onClick={() => showComment(cm.id)}>{i + 1}</button>
+        </>;
       })}
 
-      {draft && <Composer draft={draft} cancel={() => setDraft(null)}
-        existing={here.filter((x) => x.anchor?.selector === draft.anchor.selector && WAITING.includes(x.status))}
-        submit={(d, more) => {
+      {draft && <Composer key={(draft.anchor?.selector ?? 'page') + draft.x + ':' + draft.y} draft={draft} cancel={() => setDraft(null)} flush={flush}
+        existing={draft.kind === 'element' ? here.filter((x) => !x.anchor?.kind && x.anchor?.selector === draft.anchor!.selector && WAITING.includes(x.status)) : []}
+        submit={(d) => {
           const commentId = 'c_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
           const shot = draft.shot;
           void act(ensurePage().then(() => post('/event', { type: 'comment.add', commentId, route: route ?? path, url: path, anchor: draft.anchor, selectedText: draft.selectedText, ...d })))
             .then(() => shot).then((data) => { if (data) void post('/shot', { commentId, kind: 'before', data }).then(setView).catch(() => {}); });
           setDraft(null);
-          if (more) setCommenting(true); else showComment(commentId); // adding another: keep the page clear
+          if (commenting) setAdded((n) => n + 1); else showComment(commentId);
         }} />}
 
       {zoom && <div class="lightbox" role="dialog" aria-label="Before and after" onClick={() => setZoom(null)}>
@@ -256,7 +301,7 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
         </button>
         <span class="sep" />
         <StatusMenu page={page} label={route ?? path} setStatus={setStatus} />
-        <button class={'b' + (commenting ? ' picking' : '')} aria-pressed={commenting} onClick={() => { setDraft(null); setCommenting(!commenting); }}><Icon name="comment" /><span class="lbl">Comment</span><kbd>C</kbd></button>
+        <button class={'b' + (commenting ? ' picking' : '')} aria-pressed={commenting} onClick={() => (commenting ? leave() : setCommenting(true))}><Icon name="comment" /><span class="lbl">Comment</span><kbd>C</kbd></button>
         <button class="b" onClick={approve}><Icon name="check" /><span class="lbl">Approve</span><kbd>A</kbd></button>
         <button class="b next" onClick={next} data-tip="Next page that needs review"><span class="lbl">Next</span><kbd>N</kbd><Icon name="arrow" /></button>
         <span class="sep" />
@@ -405,29 +450,34 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
   );
 }
 
-function Composer({ draft, existing, submit, cancel }: { draft: Draft; existing: Comment[]; submit: (d: { text: string; category: Category; replacement?: string }, more: boolean) => void; cancel: () => void }) {
+function Composer({ draft, existing, submit, cancel, flush }: { draft: Draft; existing: Comment[]; submit: (d: { text: string; category: Category; replacement?: string }) => void; cancel: () => void; flush: { current: (() => void) | null } }) {
   const [text, setText] = useState('');
-  const [category, setCategory] = useState<Category>(draft.selectedText ? 'content' : 'visual');
+  const [category, setCategory] = useState<Category>(draft.selectedText ? 'content' : draft.kind === 'area' ? 'layout' : 'visual');
   const [replacement, setReplacement] = useState('');
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => ref.current?.focus(), []);
   const ok = text.trim() || replacement.trim();
-  const send = (more: boolean) => { if (!ok) return; submit({ text: text.trim() || `Replace the text with: ${replacement.trim()}`, category, replacement: replacement.trim() || undefined }, more); };
-  const original = draft.selectedText ?? draft.anchor.text;
+  const send = () => { if (!ok) return; submit({ text: text.trim() || `Replace the text with: ${replacement.trim()}`, category, replacement: replacement.trim() || undefined }); };
+  // Clicking the next thing on the page saves what is written here, or drops it if nothing is.
+  flush.current = () => (ok ? send() : cancel());
+  useEffect(() => () => { flush.current = null; }, []);
+  const a = draft.anchor;
+  const original = draft.kind === 'element' ? draft.selectedText ?? a?.text : undefined;
+  const about = draft.kind === 'page' ? 'A note about this page as a whole' : original ?? a?.near;
   return (
-    <form class="composer" style={{ left: Math.max(8, draft.x) + 'px', top: Math.max(8, draft.y) + 'px' }} onSubmit={(e) => { e.preventDefault(); send(false); }}
-      onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(e.shiftKey); } }}>
-      <div class="on-el"><span class="chip mono">{draft.anchor.components?.[0] ?? draft.anchor.tag}</span><span>{original ? `“${original.slice(0, 60)}”` : `<${draft.anchor.tag}>`}</span></div>
+    <form class="composer" style={{ left: draft.x + 'px', top: draft.y + 'px' }} onSubmit={(e) => { e.preventDefault(); send(); }}
+      onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e.target as HTMLElement).tagName !== 'BUTTON') { e.preventDefault(); send(); } }}>
+      <div class="on-el"><span class="chip mono">{draft.kind === 'element' ? a?.components?.[0] ?? a?.tag : KIND_LABEL[draft.kind]}</span><span>{about ? (draft.kind === 'page' ? about : `“${about.slice(0, 60)}”`) : a ? `in <${a.tag}>` : ''}</span></div>
       {existing.length > 0 && <div class="note" style="margin:0"><Icon name="alert" size={15} /><span>Already {existing.length === 1 ? 'a comment' : `${existing.length} comments`} on this element: “{existing[0].text.slice(0, 80)}”</span></div>}
-      <textarea ref={ref} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} placeholder="What should change here?" aria-label="Comment" />
+      <textarea ref={ref} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} placeholder={draft.kind === 'page' ? 'What should change on this page?' : 'What should change here?'} aria-label="Comment" />
       <div class="cats" role="group" aria-label="Kind of feedback">
         {CATEGORIES.map((k) => <button type="button" class={category === k ? 'on' : ''} aria-pressed={category === k} onClick={() => setCategory(k)}>{k}</button>)}
       </div>
       {category === 'content' && original && <input type="text" value={replacement} onInput={(e) => setReplacement((e.target as HTMLInputElement).value)} placeholder="New wording (optional)" aria-label="New wording" />}
       <div class="rowf">
-        <button type="button" class="ghost sm" onClick={cancel}>Cancel</button><span class="sp" />
-        <button type="button" class="sm" disabled={!ok} onClick={() => send(true)} data-tip="Save and pick another element  ⌘⇧↵">Save, add another</button>
-        <button type="submit" class="primary sm" disabled={!ok} data-tip="⌘↵">Save</button>
+        <span class="meta" style="margin:0">Shift+Enter for a new line</span><span class="sp" />
+        <button type="button" class="ghost sm" onClick={cancel}>Cancel</button>
+        <button type="submit" class="primary sm" disabled={!ok}>Save<kbd>↵</kbd></button>
       </div>
     </form>
   );
@@ -453,7 +503,7 @@ function CommentCard({ c, n, view, act, flash, zoom, pick, children }: { c: Comm
       <div class="top">
         {pick && <input type="checkbox" aria-label="Include when sending to an agent" checked={pick.on} onChange={pick.toggle} />}
         {n !== undefined && <span class="num">{n}</span>}
-        <span class="chip">{c.category}</span><span class={'chip ' + c.status}>{COMMENT_LABEL[c.status]}</span>
+        <span class="chip">{c.category}</span>{kindOf(c.anchor) !== 'element' && <span class="chip">{KIND_LABEL[kindOf(c.anchor)]}</span>}<span class={'chip ' + c.status}>{COMMENT_LABEL[c.status]}</span>
         <span class="sp" />
         {open && mode === 'idle' && <button class="ghost sm icon" aria-label="Edit comment" data-tip="Edit" onClick={() => { setText(c.text); setMode('edit'); }}><Icon name="edit" size={14} /></button>}
       </div>
@@ -490,7 +540,7 @@ function summaryFor(summary: string, id: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-const asText = (list: Comment[]) => list.map((c, i) => `${i + 1}. (${c.category}) ${c.text}\n   page: ${c.url}${c.anchor ? `\n   element: ${c.anchor.selector}${c.anchor.text ? `\n   text: "${c.anchor.text}"` : ''}${c.anchor.components?.length ? `\n   component: ${c.anchor.components.join(' < ')}` : ''}` : ''}${c.replacement ? `\n   replace "${c.selectedText ?? c.anchor?.text ?? ''}" with "${c.replacement}"` : ''}`).join('\n\n');
+const asText = (list: Comment[]) => list.map((c, i) => `${i + 1}. (${c.category}) ${c.text}\n   page: ${c.url}${!c.anchor ? '\n   about: the whole page' : ''}${c.anchor?.near ? `\n   text there: "${c.anchor.near}"` : ''}${c.anchor ? `\n   ${c.anchor.kind === 'point' ? 'spot in' : c.anchor.kind === 'area' ? 'area in' : 'element:'} ${c.anchor.selector}${c.anchor.text ? `\n   text: "${c.anchor.text}"` : ''}${c.anchor.components?.length ? `\n   component: ${c.anchor.components.join(' < ')}` : ''}` : ''}${c.replacement ? `\n   replace "${c.selectedText ?? c.anchor?.text ?? ''}" with "${c.replacement}"` : ''}`).join('\n\n');
 
 function Comments({ view, page, comments, act, say, flash, zoom, startComment }: { view: View; page: PageView | null; comments: Comment[]; act: Act; say: (m: string) => void; flash: string | null; zoom: (c: Comment) => void; startComment: () => void }) {
   const sendable = comments.filter((c) => ['open', 'reopened'].includes(c.status));
@@ -506,7 +556,7 @@ function Comments({ view, page, comments, act, say, flash, zoom, startComment }:
       <div class="scroll">
         <States page={page} act={act} />
         {!comments.length && <div class="empty"><span class="badge"><Icon name="comment" size={18} /></span><b>No comments on this page</b>
-          <span>Press <kbd>C</kbd>, then click anything on the page.</span><button class="sm" style="margin-top:4px" onClick={startComment}>Add a comment</button></div>}
+          <span>Press <kbd>C</kbd>, then click an element, drag an area, or pick Whole page.</span><button class="sm" style="margin-top:4px" onClick={startComment}>Add a comment</button></div>}
         <div class="list">
           {comments.map((c, i) => <CommentCard key={c.id} c={c} n={i + 1} view={view} act={act} flash={flash === c.id} zoom={zoom}
             pick={sendable.includes(c) ? { on: !skip.has(c.id), toggle: () => setSkip((s) => { const n = new Set(s); if (!n.delete(c.id)) n.add(c.id); return n; }) } : undefined} />)}
@@ -544,26 +594,48 @@ function States({ page, act }: { page: PageView | null; act: Act }) {
   );
 }
 
-function AllOpen({ view, comments, route, go, act, say, zoom }: { view: View; comments: Comment[]; route: string | null; go: (p: PageView) => void; act: Act; say: (m: string) => void; zoom: (c: Comment) => void }) {
+/** Everything still waiting, across pages. Tick comments from any number of pages and send them as one task. */
+function AllOpen({ view, comments, route, go, act, say, zoom, done }: { view: View; comments: Comment[]; route: string | null; go: (p: PageView) => void; act: Act; say: (m: string) => void; zoom: (c: Comment) => void; done: () => void }) {
   const routes = [...new Set(comments.map((c) => c.route))];
+  const sendable = comments.filter((c) => ['open', 'reopened'].includes(c.status));
+  const [skip, setSkip] = useState<Set<string>>(new Set());
+  const installed = (Object.keys(view.agents) as AgentName[]).filter((a) => view.agents[a]);
+  const [agent, setAgent] = useState<AgentName>(installed[0] ?? 'claude');
+  const chosen = sendable.filter((c) => !skip.has(c.id));
+  const chosenPages = new Set(chosen.map((c) => c.route)).size;
+  const set = (ids: string[], on: boolean) => setSkip((s) => { const n = new Set(s); for (const id of ids) if (on) n.delete(id); else n.add(id); return n; });
   if (!comments.length) return <div class="empty"><span class="badge"><Icon name="check" size={18} /></span><b>Nothing waiting</b><span>Every comment is verified, dropped or set aside for later.</span></div>;
+  const send = () => act(post('/task', { commentIds: chosen.map((c) => c.id), agent }).then((v) => { say(`Sent ${chosen.length} from ${chosenPages} page${chosenPages === 1 ? '' : 's'} to ${AGENT_LABEL[agent]}.`); done(); return v; }));
+  const text = chosen.length ? chosen : comments;
   return (
     <>
       <div class="scroll">
         {routes.map((r) => {
           const list = comments.filter((c) => c.route === r), p = view.pages.find((x) => x.route === r);
+          const mine = list.filter((c) => sendable.includes(c)), on = mine.filter((c) => !skip.has(c.id)).length;
           return <section>
-            <div class="pagehead"><span class={'dot ' + dotOf(p ?? null)} /><span class="mono" style="flex:1;color:var(--ink);overflow:hidden;text-overflow:ellipsis">{r}</span>
+            <div class="pagehead">
+              {mine.length > 0 && <input type="checkbox" aria-label={`Include all of ${r}`} checked={on === mine.length} ref={(el) => { if (el) el.indeterminate = on > 0 && on < mine.length; }} onChange={() => set(mine.map((c) => c.id), on !== mine.length)} />}
+              <span class={'dot ' + dotOf(p ?? null)} /><span class="mono" style="flex:1;color:var(--ink);overflow:hidden;text-overflow:ellipsis">{r}</span>
+              <span class="meta" style="margin:0">{list.length}</span>
               {r !== route && <button class="link" onClick={() => (p ? go(p) : location.assign(list[0].url))}>Open</button>}</div>
-            <div class="list" style="padding-top:6px">{list.map((c) => <CommentCard key={c.id} c={c} view={view} act={act} zoom={zoom} />)}</div>
+            <div class="list" style="padding-top:6px">{list.map((c) => <CommentCard key={c.id} c={c} view={view} act={act} zoom={zoom}
+              pick={sendable.includes(c) ? { on: !skip.has(c.id), toggle: () => set([c.id], skip.has(c.id)) } : undefined} />)}</div>
           </section>;
         })}
       </div>
-      <div class="foot"><span class="meta" style="flex:1;margin:0">{comments.length} waiting on {routes.length} page{routes.length === 1 ? '' : 's'}</span>
-        <button class="sm" onClick={() => navigator.clipboard.writeText(asText(comments)).then(() => say('Copied every open comment.'), () => say('Could not copy to the clipboard.'))}><Icon name="copy" size={14} />Copy all</button></div>
+      <div class="foot">
+        {sendable.length > 0 && installed.length > 0 ? <>
+          <button class="primary" style="flex:1" disabled={!chosen.length} onClick={send}><Icon name="send" size={14} />Send {chosen.length} from {chosenPages} page{chosenPages === 1 ? '' : 's'} to</button>
+          <select aria-label="Agent" value={agent} onChange={(e) => setAgent((e.target as HTMLSelectElement).value as AgentName)}>{installed.map((a) => <option value={a}>{AGENT_LABEL[a]}</option>)}</select>
+        </> : <span class="meta" style="flex:1;margin:0">{comments.length} waiting on {routes.length} page{routes.length === 1 ? '' : 's'}</span>}
+        <button class="icon" onClick={() => navigator.clipboard.writeText(asText(text)).then(() => say(`Copied ${text.length} comment${text.length === 1 ? '' : 's'}.`), () => say('Could not copy to the clipboard.'))} aria-label="Copy as text" data-tip="Copy as text"><Icon name="copy" size={15} /></button>
+      </div>
     </>
   );
 }
+
+const pagesOf = (view: View, t: Task) => new Set(t.commentIds.map((id) => view.comments.find((c) => c.id === id)?.route ?? t.route)).size;
 
 function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string, LogEntry[]>; setLogs: (f: (l: Record<string, LogEntry[]>) => Record<string, LogEntry[]>) => void; act: Act }) {
   const [open, setOpen] = useState<string | null>(view.tasks.find((t) => ['running', 'needs_reply', 'ready'].includes(t.status))?.id ?? view.tasks[0]?.id ?? null);
@@ -592,7 +664,7 @@ function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string,
           return <div class="card">
             <button class="ghost" style="width:100%;height:auto;padding:0;gap:8px;justify-content:flex-start;border-radius:8px;background:none" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : t.id)}>
               <span class={'chip ' + t.status}>{TASK_LABEL[t.status]}</span>
-              <span class="mono" style="flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;color:var(--ink)">{t.route}</span>
+              <span class="mono" style="flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;color:var(--ink)">{t.route}{pagesOf(view, t) > 1 ? ` + ${pagesOf(view, t) - 1} more` : ''}</span>
               <span class="meta" style="margin:0">{AGENT_LABEL[t.agent]} · {t.commentIds.length}</span>
             </button>
             {isOpen && <>

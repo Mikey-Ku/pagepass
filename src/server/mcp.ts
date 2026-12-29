@@ -42,6 +42,8 @@ const TOOLS = [
 
 const describeComment = (c: Comment) => {
   const a = c.anchor, L = [`[${c.id}] ${c.route} (${c.category}, ${c.status}) "${c.text}"`];
+  if (!a) L.push('  about: the page as a whole');
+  if (a?.kind) L.push(`  about: ${a.kind === 'point' ? 'a spot' : 'an area'} inside the element below${a.near ? `, text there: "${a.near}"` : ''}`);
   if (a) L.push(`  element: <${a.tag}> ${a.selector}${a.text ? `\n  element text: "${a.text}"` : ''}${a.components?.length ? `\n  React components: ${a.components.join(' < ')}` : ''}`);
   if (c.replacement) L.push(`  replace "${c.selectedText ?? a?.text ?? ''}" with "${c.replacement}"`);
   for (const r of c.replies) L.push(`  ${r.by}: ${r.text}`);
