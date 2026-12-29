@@ -7,7 +7,7 @@ import { capture } from './shots';
 import { CSS_TEXT, FONT_FACES } from './styles';
 
 interface View {
-  project: { name?: string; root: string; target: string; branch: string | null; scanError?: string; shots: boolean };
+  project: { name?: string; root: string; target: string; branch: string | null; scanError?: string; shots: boolean; isolate: boolean };
   me: string; agents: Record<AgentName, boolean>; session: Session | null;
   pages: PageView[]; coverage: Coverage; comments: Comment[]; tasks: Task[];
 }
@@ -29,14 +29,15 @@ const save = (k: string, v: boolean) => { try { localStorage.setItem('pagepass:'
 
 const STATUS_LABEL: Record<string, string> = { unreviewed: 'Not reviewed', reviewed: 'Reviewed', approved: 'Approved', changes: 'Changes requested', blocked: 'Blocked', out_of_scope: 'Out of scope' };
 const COMMENT_LABEL: Record<string, string> = { open: 'open', queued: 'with agent', implemented: 'check the fix', verified: 'verified', reopened: 'reopened', rejected: 'dropped', deferred: 'later' };
-const TASK_LABEL: Record<string, string> = { queued: 'queued', running: 'working', needs_reply: 'has a question', done: 'done, check it', failed: 'failed', cancelled: 'cancelled' };
+const TASK_LABEL: Record<string, string> = { queued: 'queued', running: 'working', needs_reply: 'has a question', ready: 'changes ready', done: 'done, check it', failed: 'failed', cancelled: 'cancelled' };
 const AGENT_LABEL: Record<AgentName, string> = { claude: 'Claude Code', codex: 'Codex' };
 const SIZE_LABEL: Record<Size, string> = { desktop: 'desktop width', phone: 'phone width' };
 const WAITING = ['open', 'reopened', 'queued', 'implemented'];
 const focusOnce = (el: HTMLElement | null) => { if (el && !el.dataset.focused) { el.dataset.focused = '1'; el.focus(); } };
-const typing = (e: Event) => e.composedPath().some((n) => n instanceof HTMLElement && (n.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)));
-const dotOf = (p: PageView | null) => (!p ? 'unreviewed' : p.stale ? 'stale' : p.missing.length ? 'partial' : p.status);
-const stateOf = (p: PageView | null) => (!p ? STATUS_LABEL.unreviewed : p.stale ? 'Changed since it was reviewed' : p.missing.length ? `${STATUS_LABEL[p.status]}, not yet at ${p.missing.map((s) => SIZE_LABEL[s]).join(' or ')}` : STATUS_LABEL[p.status]);
+const typing = (e: Event) => e.composedPath().some((n) => n instanceof HTMLElement && (n.isContentEditable || /^(TEXTAREA|SELECT)$/.test(n.tagName) || (n instanceof HTMLInputElement && !/^(checkbox|radio|button)$/.test(n.type))));
+const open = (p: PageView) => p.checks.filter((k) => !k.done);
+const dotOf = (p: PageView | null) => (!p ? 'unreviewed' : p.stale ? 'stale' : p.status !== 'unreviewed' && p.status !== 'out_of_scope' && (p.missing.length || open(p).length) ? 'partial' : p.status);
+const stateOf = (p: PageView | null) => (!p ? STATUS_LABEL.unreviewed : p.stale ? 'Changed since it was reviewed' : p.missing.length ? `${STATUS_LABEL[p.status]}, not yet at ${p.missing.map((s) => SIZE_LABEL[s]).join(' or ')}` : open(p).length ? `${STATUS_LABEL[p.status]}, ${open(p).length} state${open(p).length === 1 ? '' : 's'} still to check` : STATUS_LABEL[p.status]);
 
 /** Follows client-side navigation, which never reloads this script. */
 function usePath() {
@@ -134,7 +135,7 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
     act(ensurePage().then(() => post('/event', { type: 'page.status', route: route ?? path, status, note, viewport: { w: innerWidth, h: innerHeight } })));
   const openable = (p: PageView) => (p.dynamic ? p.example : p.route);
   const go = (p: PageView) => { const u = openable(p); if (u) location.assign(u); else say(`${p.route} needs a real example. Open one in the app and it will be remembered.`); };
-  const needs = (p: PageView) => p.inScope && (p.status === 'unreviewed' || !!p.stale || p.missing.includes(size));
+  const needs = (p: PageView) => p.inScope && p.status !== 'out_of_scope' && (p.status === 'unreviewed' || !!p.stale || p.missing.includes(size) || open(p).length > 0);
   const next = () => {
     if (!view) return;
     const todo = view.pages.filter((p) => needs(p) && p.route !== route);
@@ -193,7 +194,7 @@ function App({ host, mount }: { host: HTMLElement; mount: HTMLElement }) {
   const c = view.coverage;
   const hr = hover?.getBoundingClientRect();
   const waitingAll = view.comments.filter((x) => WAITING.includes(x.status));
-  const active = view.tasks.filter((t) => ['queued', 'running', 'needs_reply'].includes(t.status)).length;
+  const active = view.tasks.filter((t) => ['queued', 'running', 'needs_reply', 'ready'].includes(t.status)).length;
 
   return (
     <>
@@ -360,7 +361,7 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
               <span><i style="background:var(--ok)" /><b>{c.approved}</b> approved</span>
               <span><i style="background:#7d838c" /><b>{c.reviewed - c.approved}</b> reviewed only</span>
               <span><i style="background:#f08c00" /><b>{c.stale}</b> changed since</span>
-              {sized && <span><i style="background:#f08c00" /><b>{c.partial}</b> one width only</span>}
+              {(sized || c.partial > 0) && <span><i style="background:#f08c00" /><b>{c.partial}</b> part checked</span>}
               <span><i style="background:var(--bad)" /><b>{c.blocked}</b> blocked</span>
               <span><i style="background:var(--line-2)" /><b>{c.unreviewed}</b> not reviewed</span>
               {c.excluded > 0 && <span><i style="border:1px dashed var(--faint)" /><b>{c.excluded}</b> out of scope</span>}
@@ -391,7 +392,7 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
             {rows.map((p) => <button class={'row' + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
               <span class={'dot ' + dotOf(p)} />
               <span class="r">{p.route}</span>
-              {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
+              {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : open(p).length ? <span class="n">{open(p).length} state{open(p).length === 1 ? '' : 's'}</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
               {sized && <span class="sz" aria-label={`Checked at: ${p.sizes.join(', ') || 'no width yet'}`}>
                 <span class={p.sizes.includes('desktop') ? 'got' : ''}><Icon name="desktop" size={13} /></span><span class={p.sizes.includes('phone') ? 'got' : ''}><Icon name="phone" size={13} /></span>
               </span>}
@@ -503,6 +504,7 @@ function Comments({ view, page, comments, act, say, flash, zoom, startComment }:
   return (
     <>
       <div class="scroll">
+        <States page={page} act={act} />
         {!comments.length && <div class="empty"><span class="badge"><Icon name="comment" size={18} /></span><b>No comments on this page</b>
           <span>Press <kbd>C</kbd>, then click anything on the page.</span><button class="sm" style="margin-top:4px" onClick={startComment}>Add a comment</button></div>}
         <div class="list">
@@ -518,6 +520,27 @@ function Comments({ view, page, comments, act, say, flash, zoom, startComment }:
         <button class="icon" disabled={!chosen.length} onClick={copy} aria-label="Copy as text" data-tip="Copy as text"><Icon name="copy" size={15} /></button>
       </div>}
     </>
+  );
+}
+
+/** Named states of one page that a single look does not cover: an empty list, an error, another role. */
+function States({ page, act }: { page: PageView | null; act: Act }) {
+  const [name, setName] = useState('');
+  const route = page?.route ?? location.pathname;
+  const send = (n: string, done: boolean, removed = false) => act(post('/event', { type: 'page.check', route, name: n, done, removed }));
+  const checks = page?.checks ?? [];
+  return (
+    <section class="states" aria-label="States of this page to check">
+      <p class="label">States to check{checks.length ? ` · ${checks.filter((k) => k.done).length}/${checks.length}` : ''}</p>
+      {checks.map((k) => <div class="state">
+        <label class="check"><input type="checkbox" checked={k.done} onChange={() => send(k.name, !k.done)} /><span>{k.name}</span></label>
+        <button class="ghost sm icon" aria-label={`Remove ${k.name}`} onClick={() => send(k.name, false, true)}><Icon name="x" size={13} /></button>
+      </div>)}
+      <form onSubmit={(e) => { e.preventDefault(); const n = name.trim().slice(0, 60); if (!n || !page) return; void send(n, false); setName(''); }}>
+        <input type="text" value={name} disabled={!page} onInput={(e) => setName((e.target as HTMLInputElement).value)} placeholder="Add one: empty list, error, signed in as applicant" aria-label="Add a state to check" />
+        <button class="sm" type="submit" disabled={!name.trim() || !page}>Add</button>
+      </form>
+    </section>
   );
 }
 
@@ -543,7 +566,7 @@ function AllOpen({ view, comments, route, go, act, say, zoom }: { view: View; co
 }
 
 function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string, LogEntry[]>; setLogs: (f: (l: Record<string, LogEntry[]>) => Record<string, LogEntry[]>) => void; act: Act }) {
-  const [open, setOpen] = useState<string | null>(view.tasks.find((t) => ['running', 'needs_reply'].includes(t.status))?.id ?? view.tasks[0]?.id ?? null);
+  const [open, setOpen] = useState<string | null>(view.tasks.find((t) => ['running', 'needs_reply', 'ready'].includes(t.status))?.id ?? view.tasks[0]?.id ?? null);
   const [reply, setReply] = useState('');
   const feed = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -551,10 +574,18 @@ function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string,
     fetch(`${API}/task/${open}/log`).then((r) => r.json()).then((entries) => setLogs((l) => ({ ...l, [open]: entries }))).catch(() => {});
   }, [open]);
   useEffect(() => { if (feed.current) feed.current.scrollTop = feed.current.scrollHeight; }, [logs, open]);
+  const [patch, setPatch] = useState('');
+  const openTask = view.tasks.find((t) => t.id === open);
+  useEffect(() => {
+    setPatch('');
+    if (openTask?.status === 'ready') fetch(`${API}/task/${openTask.id}/patch`).then((r) => r.text()).then(setPatch).catch(() => {});
+  }, [open, openTask?.status]);
   if (!view.tasks.length) return <div class="empty"><span class="badge"><Icon name="spark" size={18} /></span><b>No agent runs yet</b><span>Send a page's comments to an agent. It works in this repository, one task at a time, while you keep reviewing.</span></div>;
   return (
     <div class="scroll">
-      <div class="note plain"><Icon name="alert" size={15} /><span>Agents edit the files your dev server is showing, so a page can reload while you look at it.</span></div>
+      <div class="note plain"><Icon name="alert" size={15} /><span>{view.project.isolate
+        ? 'Agents work in a separate copy of the repository. Your files change only when you apply their changes.'
+        : 'Agents edit the files your dev server is showing, so a page can reload while you look at it.'}</span></div>
       <div class="list">
         {view.tasks.map((t) => {
           const isOpen = open === t.id;
@@ -566,10 +597,14 @@ function Agents({ view, logs, setLogs, act }: { view: View; logs: Record<string,
             </button>
             {isOpen && <>
               {t.question && t.status === 'needs_reply' && <div class="note"><Icon name="alert" size={15} /><span>{t.question}</span></div>}
-              {t.summary && t.status !== 'needs_reply' && <p style="margin-top:8px">{t.summary}</p>}
+              {t.summary && t.status !== 'needs_reply' && <p style="margin-top:8px">{t.summary.replace(/[*`]/g, '')}</p>}
               {!!t.files?.length && <div class="meta">Changed: {t.files.join(', ')}</div>}
+              {t.status === 'ready' && <pre class="diff" aria-label="Proposed changes">{patch.split('\n').filter((l) => !/^(index |diff --git|new file|deleted file|similarity|rename)/.test(l)).map((l) =>
+                <span class={l.startsWith('+') && !l.startsWith('+++') ? 'add' : l.startsWith('-') && !l.startsWith('---') ? 'del' : l.startsWith('@@') || l.startsWith('+++') || l.startsWith('---') ? 'hunk' : ''}>{l + '\n'}</span>)}</pre>}
+              {t.status === 'ready' && <div class="acts"><button class="primary sm" onClick={() => act(post('/task/apply', { taskId: t.id }))}><Icon name="check" size={14} />Apply to my files</button>
+                <button class="sm" onClick={() => act(post('/task/discard', { taskId: t.id }))}>Discard</button></div>}
               <div class="feed" ref={feed}>{(logs[t.id] ?? []).map((e) => <div class={e.kind}>{e.kind === 'tool' ? '› ' : e.kind === 'you' ? 'you: ' : ''}{e.text}</div>)}{!(logs[t.id] ?? []).length && <div class="tool">No output yet.</div>}</div>
-              {['needs_reply', 'done', 'failed', 'cancelled'].includes(t.status) && <form style="display:flex;gap:6px;margin-top:10px" onSubmit={(e) => { e.preventDefault(); if (!reply.trim()) return; void act(post('/task/reply', { taskId: t.id, text: reply.trim() })); setReply(''); }}>
+              {['needs_reply', 'ready', 'done', 'failed', 'cancelled'].includes(t.status) && <form style="display:flex;gap:6px;margin-top:10px" onSubmit={(e) => { e.preventDefault(); if (!reply.trim()) return; void act(post('/task/reply', { taskId: t.id, text: reply.trim() })); setReply(''); }}>
                 <input type="text" style="border-radius:999px;height:32px" value={reply} onInput={(e) => setReply((e.target as HTMLInputElement).value)} placeholder={t.status === 'needs_reply' ? 'Answer the question' : 'Follow up with this agent'} aria-label="Message to the agent" />
                 <button class="primary icon" type="submit" aria-label="Send" disabled={!reply.trim()}><Icon name="send" size={14} /></button>
               </form>}

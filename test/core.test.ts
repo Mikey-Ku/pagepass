@@ -44,7 +44,7 @@ describe('fold', () => {
 });
 
 describe('coverage', () => {
-  const p = (status: PageView['status'], extra: Partial<PageView> = {}): PageView => ({ route: '/' + Math.random(), file: 'x', group: 'g', dynamic: false, source: 'scan', status, stale: null, openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [], ...extra });
+  const p = (status: PageView['status'], extra: Partial<PageView> = {}): PageView => ({ route: '/' + Math.random(), file: 'x', group: 'g', dynamic: false, source: 'scan', status, stale: null, openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [], checks: [], ...extra });
   it('matches the worked example: 12 known, 2 excluded, 10 required', () => {
     const pages = [p('out_of_scope'), p('out_of_scope'), p('approved'), p('approved'), p('approved'), p('approved'),
       p('changes'), p('changes'), p('approved', { stale: { files: ['a.tsx'] } }), p('blocked'), p('unreviewed'), p('unreviewed')];
@@ -132,12 +132,25 @@ describe('screen widths', () => {
     expect(reset.pages['/'].sizes).toEqual({});
   });
   it('does not count a page as reviewed until every width the goal asks for is done', () => {
-    const base = { file: 'x', group: 'g', dynamic: false, source: 'scan' as const, stale: null, openComments: 0, toVerify: 0, inScope: true };
+    const base = { file: 'x', group: 'g', dynamic: false, source: 'scan' as const, stale: null, openComments: 0, toVerify: 0, inScope: true, checks: [] };
     const c = coverage([
       { ...base, route: '/a', status: 'approved', sizes: ['desktop'], missing: ['phone'] },
       { ...base, route: '/b', status: 'approved', sizes: ['desktop', 'phone'], missing: [] },
     ]);
     expect(c).toMatchObject({ required: 2, reviewed: 1, approved: 1, partial: 1 });
+  });
+  it('does not count a page as reviewed while a listed state is unchecked', () => {
+    const base = { file: 'x', group: 'g', dynamic: false, source: 'scan' as const, stale: null, openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [] };
+    const c = coverage([
+      { ...base, route: '/a', status: 'approved', checks: [{ name: 'empty list', done: false }] },
+      { ...base, route: '/b', status: 'approved', checks: [{ name: 'empty list', done: true }] },
+    ]);
+    expect(c).toMatchObject({ required: 2, reviewed: 1, partial: 1 });
+  });
+  it('adds, ticks and removes page states from history', () => {
+    const k = (id: string, ts: string, done: boolean, removed?: boolean): Event => ({ id, ts, author: 'ana', type: 'page.check', route: '/', name: 'empty list', done, removed, revision: rev });
+    expect(fold([k('1', '2026-01-01T00:00:00Z', false), k('2', '2026-01-01T00:01:00Z', true)]).pages['/'].checks).toMatchObject({ 'empty list': { done: true } });
+    expect(fold([k('1', '2026-01-01T00:00:00Z', true), k('2', '2026-01-01T00:01:00Z', false, true)]).pages['/'].checks).toEqual({});
   });
 });
 

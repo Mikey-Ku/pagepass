@@ -75,7 +75,7 @@ export function callTool(store: Store, name: string, args: any): string {
   if (name === 'review_status') {
     // Staleness needs the source tree and is left to the review page; this is the recorded state only.
     const pages: PageView[] = Object.entries(state.pages).map(([route, p]) => ({ route, file: '', group: '', dynamic: false, source: 'scan', status: p.status, stale: null,
-      openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [] }));
+      openComments: 0, toVerify: 0, inScope: true, sizes: [], missing: [], checks: [] }));
     const c = coverage(pages);
     const waiting = comments.filter((x) => x.status === 'open' || x.status === 'reopened').length;
     const toCheck = comments.filter((x) => x.status === 'implemented').length;

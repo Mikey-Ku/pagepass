@@ -2,7 +2,8 @@
 
 export type PageStatus = 'unreviewed' | 'reviewed' | 'approved' | 'changes' | 'blocked' | 'out_of_scope';
 export type CommentStatus = 'open' | 'queued' | 'implemented' | 'verified' | 'reopened' | 'rejected' | 'deferred';
-export type TaskStatus = 'queued' | 'running' | 'needs_reply' | 'done' | 'failed' | 'cancelled';
+// 'ready': an isolated run finished and its changes wait as a patch for the reviewer to apply or discard.
+export type TaskStatus = 'queued' | 'running' | 'needs_reply' | 'ready' | 'done' | 'failed' | 'cancelled';
 export type AgentName = 'claude' | 'codex';
 export const CATEGORIES = ['visual', 'layout', 'content', 'interaction', 'bug'] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -42,6 +43,7 @@ export type Event = Base & (
   | { type: 'session.start'; sessionId: string; goal: string; scope: string | null; sizes?: Size[] }
   | { type: 'page.status'; route: string; status: PageStatus; note?: string; revision: Revision; viewport?: { w: number; h: number } }
   | { type: 'page.example'; route: string; url: string }
+  | { type: 'page.check'; route: string; name: string; done: boolean; removed?: boolean; revision: Revision }
   | { type: 'page.add'; route: string; group?: string }
   | { type: 'comment.add'; commentId: string; route: string; url: string; text: string; category: Category;
       anchor: Anchor | null; selectedText?: string; replacement?: string; revision: Revision }
@@ -55,7 +57,8 @@ export type Event = Base & (
 export type EventInput = Event extends infer E ? (E extends Event ? Omit<E, 'id' | 'ts' | 'author'> : never) : never;
 
 export interface PageState { status: PageStatus; by?: string; at?: string; note?: string; revision?: Revision; example?: string;
-  sizes?: Partial<Record<Size, Revision>> } // widths the current status was set at, each with the source it was set against
+  sizes?: Partial<Record<Size, Revision>>;
+  checks?: Record<string, { done: boolean; revision?: Revision; by: string }> } // named states of the page (empty, error, a role) to look at // widths the current status was set at, each with the source it was set against
 export interface Comment {
   id: string; route: string; url: string; text: string; category: Category; anchor: Anchor | null;
   selectedText?: string; replacement?: string; author: string; at: string; status: CommentStatus;
@@ -96,6 +99,11 @@ export function fold(events: Event[]): State {
         break;
       }
       case 'page.example': page(e.route).example = e.url; break;
+      case 'page.check': {
+        const checks = (page(e.route).checks ??= {});
+        if (e.removed) delete checks[e.name]; else checks[e.name] = { done: e.done, revision: e.revision, by: e.author };
+        break;
+      }
       case 'page.add': if (!s.manualPages.some((p) => p.route === e.route)) s.manualPages.push({ route: e.route, group: e.group }); break;
       case 'comment.add':
         s.comments[e.commentId] = { id: e.commentId, route: e.route, url: e.url, text: e.text, category: e.category,
@@ -131,13 +139,14 @@ export interface PageView extends InventoryPage {
   openComments: number; toVerify: number; inScope: boolean;
   sizes: Size[];            // widths with a current decision
   missing: Size[];          // widths the goal asks for that have none
+  checks: { name: string; done: boolean }[]; // states to look at; done only while the source is unchanged
 }
 export interface Coverage { required: number; reviewed: number; approved: number; changes: number; blocked: number;
   stale: number; partial: number; unreviewed: number; excluded: number; openComments: number; toVerify: number }
 
 /**
  * Coverage counts only current human decisions. A stale approval, a blocked page, or a page not yet
- * checked at every width the goal asks for stays in the required total and does not count as reviewed.
+ * checked at every width the goal asks for and in every state listed for it stays in the required total and does not count as reviewed.
  */
 export function coverage(pages: PageView[]): Coverage {
   const c: Coverage = { required: 0, reviewed: 0, approved: 0, changes: 0, blocked: 0, stale: 0, partial: 0, unreviewed: 0, excluded: 0, openComments: 0, toVerify: 0 };
@@ -150,7 +159,7 @@ export function coverage(pages: PageView[]): Coverage {
     if (p.status === 'blocked') { c.blocked++; continue; }
     if (p.status === 'unreviewed') { c.unreviewed++; continue; }
     if (p.stale) { c.stale++; continue; }
-    if (p.missing.length) { c.partial++; continue; }
+    if (p.missing.length || p.checks.some((k) => !k.done)) { c.partial++; continue; }
     c.reviewed++;
     if (p.status === 'approved') c.approved++;
     if (p.status === 'changes') c.changes++;

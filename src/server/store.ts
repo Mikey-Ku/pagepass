@@ -53,6 +53,12 @@ export class Store {
   shotTime(commentId: string, kind: ShotKind): number | undefined { try { return Math.round(statSync(this.shotPath(commentId, kind)).mtimeMs); } catch { return undefined; } }
   dropShot(commentId: string, kind: ShotKind) { rmSync(this.shotPath(commentId, kind), { force: true }); }
 
+  // Changes from an isolated agent run, waiting for the reviewer to apply or discard.
+  patchPath(taskId: string) { return join(this.dir, 'local', 'patches', `${taskId}.patch`); }
+  savePatch(taskId: string, patch: string) { mkdirSync(join(this.dir, 'local', 'patches'), { recursive: true }); writeFileSync(this.patchPath(taskId), patch); }
+  patch(taskId: string): string { try { return readFileSync(this.patchPath(taskId), 'utf8'); } catch { return ''; } }
+  dropPatch(taskId: string) { rmSync(this.patchPath(taskId), { force: true }); }
+
   taskLogPath(taskId: string) { return join(this.dir, 'local', 'tasks', `${taskId}.jsonl`); }
   appendTaskLog(taskId: string, entry: object) { appendFileSync(this.taskLogPath(taskId), JSON.stringify(entry) + '\n'); }
   taskLog(taskId: string): object[] {

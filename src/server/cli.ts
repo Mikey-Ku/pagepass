@@ -10,6 +10,7 @@ import { createProxy, PREFIX } from './proxy';
 import { available, buildPrompt, run, type LogEntry } from './agents';
 import { exportMarkdown } from './export';
 import { runMcp } from './mcp';
+import { applyPatch, closeWorktree, filesIn, openWorktree } from './isolate';
 
 const VERSION = '0.2.0';
 
@@ -24,6 +25,7 @@ Usage: pagepass [options]        run inside your app's repository, with its dev 
   --name <name>    your name on comments         (default: git user.name)
   --private        keep .pagepass out of git status on this machine (.git/info/exclude)
   --no-shots       do not take before and after screenshots of commented elements
+  --isolate        agents work in a separate Git worktree; you apply their changes yourself
   --export         print the review as Markdown and exit
   -h, --help
 `;
@@ -34,7 +36,7 @@ function parseArgs(argv: string[]) {
     const a = argv[i];
     if (a === '-h' || a === '--help') o.help = true;
     else if (a === 'mcp' && i === 0) o.mcp = true;
-    else if (a === '--private' || a === '--export' || a === '--no-shots') o[a.slice(2)] = true;
+    else if (a === '--private' || a === '--export' || a === '--no-shots' || a === '--isolate') o[a.slice(2)] = true;
     else if (a.startsWith('--') && argv[i + 1] !== undefined) o[a.slice(2)] = argv[++i];
     else { console.error(`Unknown option: ${a}\n\n${HELP}`); process.exit(2); }
   }
@@ -58,6 +60,7 @@ const store = new Store(root, author);
 
 const mcp = !!args.mcp;
 const shots = !args['no-shots'];
+const isolate = !!args.isolate;
 // The MCP server only reads and writes review history; it never needs the page list.
 const rescan = (): ReturnType<typeof scanPages> => (mcp ? { pages: [], appDir: null } : scanPages(appRoot, appPrefix));
 const freshClosures = () => new Closures(root, scan.appDir, appRoot);
@@ -86,6 +89,7 @@ function view() {
     const sizes = decided ? (Object.entries(ps.sizes ?? {}) as [Size, Revision][])
       .filter(([, rev]) => !p.file || !staleness(root, rev, closures.of(p.file), hash, diffCache)).map(([k]) => k) : [];
     return {
+      checks: Object.entries(ps.checks ?? {}).map(([name, k]) => ({ name, done: k.done && !(p.file && staleness(root, k.revision, closures.of(p.file), hash, diffCache)) })),
       sizes, missing: decided ? (state.session?.sizes ?? []).filter((x) => !sizes.includes(x)) : [],
       ...p, status: ps.status, by: ps.by, at: ps.at, note: ps.note, example: ps.example,
       stale: decided && p.file ? staleness(root, ps.revision, closures.of(p.file), hash, diffCache) : null,
@@ -95,7 +99,7 @@ function view() {
     };
   });
   return {
-    project: { name: (appPrefix ? `${root.split('/').pop()}/${appPrefix}` : root.split('/').pop()), root, target: target.origin, branch: git(root, ['rev-parse', '--abbrev-ref', 'HEAD']), scanError: scan.error, shots },
+    project: { name: (appPrefix ? `${root.split('/').pop()}/${appPrefix}` : root.split('/').pop()), root, target: target.origin, branch: git(root, ['rev-parse', '--abbrev-ref', 'HEAD']), scanError: scan.error, shots, isolate },
     me: author, agents, session: state.session, pages, coverage: coverage(pages),
     comments: Object.values(state.comments).map((c) => ({ ...c, shots: { before: store.shotTime(c.id, 'before'), after: store.shotTime(c.id, 'after') } })),
     tasks: Object.values(state.tasks).sort((a, b) => (a.at < b.at ? 1 : -1)),
@@ -131,19 +135,34 @@ async function pump() {
   const beforeHash = new Map([...before].map((f) => [f, new Closures(root, null).hash(f)]));
   record({ type: 'task.status', taskId: task.id, status: 'running' });
   changed();
-  const r = run({ agent: task.agent, cwd: root, prompt, resume: reply ? task.agentSession : undefined, onLog: (e) => log(task.id, e) });
+  // Isolated runs get their own worktree; the same path is reused so a follow-up can resume the agent's session.
+  const wt = isolate ? join(store.dir, 'local', 'worktrees', task.id) : null;
+  if (wt) {
+    try { openWorktree(root, wt, store.patch(task.id)); }
+    catch (e: any) {
+      record({ type: 'task.status', taskId: task.id, status: 'failed', summary: `Could not create a worktree: ${String(e?.stderr || e?.message || e).trim().slice(0, 300)}` });
+      changed(); void pump(); return;
+    }
+  }
+  const r = run({ agent: task.agent, cwd: wt ?? root, prompt, resume: reply ? task.agentSession : undefined, onLog: (e) => log(task.id, e) });
   running = { taskId: task.id, child: r.child };
   const result = await r.done;
   running = null;
   closures = freshClosures(); // files changed: drop cached hashes and import lists
   const fresh = new Closures(root, null);
-  const files = [...dirtyFiles()].filter((f) => !before.has(f) || beforeHash.get(f) !== fresh.hash(f));
+  let patch = '';
+  if (wt) { try { patch = closeWorktree(root, wt); } catch (e: any) { log(task.id, { kind: 'error', text: `Could not read the changes: ${String(e?.message ?? e).slice(0, 200)}` }); } }
+  const files = wt ? filesIn(patch) : [...dirtyFiles()].filter((f) => !before.has(f) || beforeHash.get(f) !== fresh.hash(f));
   const all = [...new Set([...(task.files ?? []), ...files])];
   const question = /^QUESTION:\s*(.+)$/im.exec(result.summary)?.[1];
   if (result.cancelled) record({ type: 'task.status', taskId: task.id, status: 'cancelled', summary: 'Cancelled.', files: all, agentSession: result.agentSession });
   else if (!result.ok) { log(task.id, { kind: 'error', text: result.summary }); record({ type: 'task.status', taskId: task.id, status: 'failed', summary: result.summary, files: all, agentSession: result.agentSession }); }
   else if (question) record({ type: 'task.status', taskId: task.id, status: 'needs_reply', summary: result.summary, question, files: all, agentSession: result.agentSession });
-  else {
+  else if (wt && patch.trim()) {
+    // Nothing has touched the reviewer's files yet. The patch waits until they apply or discard it.
+    store.savePatch(task.id, patch);
+    record({ type: 'task.status', taskId: task.id, status: 'ready', summary: result.summary, files: all, agentSession: result.agentSession });
+  } else {
     record({ type: 'task.status', taskId: task.id, status: 'done', summary: result.summary, files: all, agentSession: result.agentSession });
     // "implemented" is the agent's claim. Only the reviewer can move a comment to verified.
     for (const c of comments) if (fold(store.events()).comments[c.id]?.status === 'queued') record({ type: 'comment.status', commentId: c.id, status: 'implemented' });
@@ -160,7 +179,7 @@ function recoverInterrupted() {
 }
 
 // ---- API ----------------------------------------------------------------------------------------------------
-const CLIENT_EVENTS = new Set(['session.start', 'page.status', 'page.example', 'page.add', 'comment.add', 'comment.edit', 'comment.status', 'comment.reply']);
+const CLIENT_EVENTS = new Set(['session.start', 'page.status', 'page.example', 'page.check', 'page.add', 'comment.add', 'comment.edit', 'comment.status', 'comment.reply']);
 
 async function body(req: http.IncomingMessage): Promise<any> {
   let s = '';
@@ -199,6 +218,8 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
     res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
     return res.end(exportMarkdown(view()));
   }
+  const pm = /^\/api\/task\/([\w]+)\/patch$/.exec(path);
+  if (req.method === 'GET' && pm) { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); return res.end(store.patch(pm[1])); }
   const m = /^\/api\/task\/([\w]+)\/log$/.exec(path);
   if (req.method === 'GET' && m) return json(res, 200, store.taskLog(m[1]));
 
@@ -210,7 +231,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
 
   if (path === '/api/event') {
     if (!CLIENT_EVENTS.has(b.type)) return json(res, 400, { error: 'unknown event type' });
-    if (b.type === 'page.status' || b.type === 'comment.add') {
+    if (b.type === 'page.status' || b.type === 'page.check' || b.type === 'comment.add') {
       const file = scan.pages.find((p) => p.route === b.route)?.file;
       b.revision = revisionFor(root, file ? closures.of(file) : [], (f) => closures.hash(f));
     }
@@ -245,6 +266,20 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, path: st
     for (const id of t.commentIds) { record({ type: 'comment.status', commentId: id, status: 'queued' }); store.dropShot(id, 'after'); }
     record({ type: 'task.status', taskId: t.id, status: 'queued' });
     void pump();
+  } else if (path === '/api/task/apply' || path === '/api/task/discard') {
+    const t = fold(store.events()).tasks[b.taskId];
+    if (!t || t.status !== 'ready') return json(res, 409, { error: 'this task has no changes waiting' });
+    if (path === '/api/task/apply') {
+      const problem = applyPatch(root, store.patch(t.id));
+      if (problem) return json(res, 409, { error: `The changes no longer fit your files, so nothing was applied. ${problem}` });
+      record({ type: 'task.status', taskId: t.id, status: 'done', summary: t.summary });
+      for (const id of t.commentIds) { record({ type: 'comment.status', commentId: id, status: 'implemented' }); store.dropShot(id, 'after'); }
+      closures = freshClosures();
+    } else {
+      record({ type: 'task.status', taskId: t.id, status: 'cancelled', summary: 'Changes discarded. Your files were not touched.' });
+      for (const id of t.commentIds) record({ type: 'comment.status', commentId: id, status: 'open' });
+    }
+    store.dropPatch(t.id);
   } else if (path === '/api/task/cancel') {
     const r = running as { taskId: string; child: ChildProcess } | null;
     if (r && r.taskId === b.taskId) r.child.kill('SIGTERM');
