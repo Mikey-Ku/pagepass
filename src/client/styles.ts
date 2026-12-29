@@ -147,6 +147,27 @@ label.check{display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--t
 .nums{display:grid;grid-template-columns:1fr 1fr;gap:3px 12px;color:var(--mute);font-size:12px}
 .nums span{display:flex;align-items:center;gap:6px}.nums b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
 .nums i{width:7px;height:7px;border-radius:50%;flex:none}
+.goal{padding:12px 14px}
+.sum{display:flex;align-items:center;justify-content:space-between}
+.sum .big{margin-top:0}
+.nums:empty{display:none}
+.goalline{width:100%;height:auto;min-height:28px;margin-top:8px;padding:5px 8px;border:0;border-radius:10px;background:none;justify-content:flex-start;gap:7px;text-align:left;white-space:normal;font-weight:400;color:var(--mute);line-height:1.35}
+.goalline:hover{background:var(--soft-2);color:var(--ink)}
+.goalline:active{transform:none}
+.goalline b{font-weight:500;color:var(--ink)}
+.goalline .ico{align-self:flex-start;margin-top:2px}
+.scroll>section{padding-bottom:6px}
+.fold{width:calc(100% - 16px);margin:0 8px;height:32px;padding:0 9px 0 5px;border:0;border-radius:10px;background:none;justify-content:flex-start;gap:5px;text-align:left;font-weight:500;color:var(--ink);position:sticky;top:0;z-index:1;background:#fff}
+.fold:hover{background:var(--soft)}
+.fold:active{transform:none}
+.fold .tw{display:grid;place-items:center;color:var(--hair);transform:rotate(-90deg);transition:transform var(--dur-fast) var(--ease)}
+.fold .tw.open{transform:none}
+.fold .name{flex:1;overflow:hidden;text-overflow:ellipsis}
+.fold .n{font-size:11px;font-weight:400;color:var(--mute)}
+.fold .prog{font-size:11px;font-weight:500;color:var(--mute);background:var(--soft-2);border-radius:999px;padding:1px 7px;font-variant-numeric:tabular-nums}
+.fold .prog.all{background:var(--ok-soft);color:var(--ok-ink)}
+.fold.here .name{color:var(--blue-ink)}
+.row.in{width:calc(100% - 34px);margin-left:26px}
 .acts{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;align-items:center}
 .tools{padding:0 12px 10px;display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
 .search{position:relative}

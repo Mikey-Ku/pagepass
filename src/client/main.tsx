@@ -356,7 +356,10 @@ type Filter = 'all' | 'todo' | 'stale' | 'feedback';
 function Pages({ view, route, go, close, act, needs }: { view: View; route: string | null; go: (p: PageView) => void; close: () => void; act: Act; needs: (p: PageView) => boolean }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [q, setQ] = useState('');
-  const [editing, setEditing] = useState(!view.session);
+  const [editing, setEditing] = useState(false);
+  const [folds, setFolds] = useState<Record<string, boolean>>({});
+  const cur = useRef<HTMLButtonElement>(null);
+  useEffect(() => { cur.current?.scrollIntoView({ block: 'nearest' }); }, [route]);
   const [goal, setGoal] = useState(view.session?.goal ?? '');
   const [scope, setScope] = useState(view.session?.scope ?? '');
   const [phone, setPhone] = useState(view.session?.sizes.includes('phone') ?? false);
@@ -366,6 +369,20 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
   const inScope = view.pages.filter((p) => p.inScope);
   const tests: Record<Filter, (p: PageView) => boolean> = { all: () => true, todo: needs, stale: (p) => !!p.stale, feedback: (p) => p.openComments + p.toVerify > 0 };
   const list = inScope.filter(tests[filter]).filter((p) => !q.trim() || p.route.toLowerCase().includes(q.trim().toLowerCase()));
+  // Sections with one page are listed plainly; only real sections become folders.
+  const count = (g: string) => inScope.filter((p) => p.group === g).length;
+  const folders = groups.filter((g) => count(g) > 1);
+  const lone = list.filter((p) => count(p.group) <= 1);
+  const here = view.pages.find((p) => p.route === route)?.group;
+  const narrowed = filter !== 'all' || !!q.trim();
+  const row = (p: PageView, label: string, inner = false) => <button ref={p.route === route ? cur : undefined} class={'row' + (inner ? ' in' : '') + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${p.route}\n${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
+    <span class={'dot ' + dotOf(p)} />
+    <span class="r">{label}</span>
+    {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : open(p).length ? <span class="n">{open(p).length} state{open(p).length === 1 ? '' : 's'}</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
+    {sized && <span class="sz" aria-label={`Checked at: ${p.sizes.join(', ') || 'no width yet'}`}>
+      <span class={p.sizes.includes('desktop') ? 'got' : ''}><Icon name="desktop" size={13} /></span><span class={p.sizes.includes('phone') ? 'got' : ''}><Icon name="phone" size={13} /></span>
+    </span>}
+  </button>;
   const pct = (n: number) => (c.required ? (n / c.required) * 100 : 0) + '%';
   const stalePage = view.pages.find((p) => p.route === route && p.stale);
   const start = (e: Event) => {
@@ -382,39 +399,39 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
         {editing ? (
           <form onSubmit={start}>
             <p class="label" style="margin:0">What is this review for?</p>
-            <textarea value={goal} onInput={(e) => setGoal((e.target as HTMLTextAreaElement).value)} placeholder="For example: tidy the layout and wording on every applicant page before the pilot" aria-label="Review goal" />
+            <textarea ref={focusOnce} value={goal} onInput={(e) => setGoal((e.target as HTMLTextAreaElement).value)} placeholder="For example: tidy the layout and wording on every applicant page before the pilot" aria-label="Review goal" />
             <label class="check"><input type="checkbox" checked={phone} onChange={(e) => setPhone((e.target as HTMLInputElement).checked)} />Check every page at phone width too</label>
             <div class="rowf">
               <select aria-label="Which pages" value={scope} onChange={(e) => setScope((e.target as HTMLSelectElement).value)}>
                 <option value="">All {view.pages.length} pages</option>
                 {groups.map((g) => <option value={g}>{g} only ({view.pages.filter((p) => p.group === g).length})</option>)}
               </select>
-              {view.session && <button type="button" class="ghost" onClick={() => setEditing(false)}>Cancel</button>}
+              <button type="button" class="ghost" onClick={() => setEditing(false)}>Cancel</button>
               <button class="primary" type="submit" disabled={!goal.trim()}>Start</button>
             </div>
           </form>
         ) : (
           <>
-            <p class="label">Goal{view.session?.scope ? ` · ${view.session.scope} only` : ''}{sized ? ' · desktop and phone' : ''}</p>
-            <p class="text">{view.session?.goal}</p>
-            <div class="big"><b>{c.reviewed}</b><span>of {c.required} pages reviewed</span></div>
+            <div class="sum">
+              <div class="big"><b>{c.reviewed}</b><span>of {c.required} pages reviewed</span></div>
+              <button class="ghost sm icon" aria-label="Export the review as Markdown" data-tip="Export" onClick={() => window.open(API + '/export', '_blank', 'noopener')}><Icon name="download" size={15} /></button>
+            </div>
             <div class="meter" role="img" aria-label={`${c.reviewed} of ${c.required} reviewed, ${c.approved} approved`}>
               <i style={{ width: pct(c.approved), background: 'var(--ok)' }} /><i style={{ width: pct(c.reviewed - c.approved), background: '#7d838c' }} />
               <i style={{ width: pct(c.stale + c.partial), background: '#f08c00' }} /><i style={{ width: pct(c.blocked), background: 'var(--bad)' }} />
             </div>
             <div class="nums">
-              <span><i style="background:var(--ok)" /><b>{c.approved}</b> approved</span>
-              <span><i style="background:#7d838c" /><b>{c.reviewed - c.approved}</b> reviewed only</span>
-              <span><i style="background:#f08c00" /><b>{c.stale}</b> changed since</span>
-              {(sized || c.partial > 0) && <span><i style="background:#f08c00" /><b>{c.partial}</b> part checked</span>}
-              <span><i style="background:var(--bad)" /><b>{c.blocked}</b> blocked</span>
-              <span><i style="background:var(--line-2)" /><b>{c.unreviewed}</b> not reviewed</span>
+              {c.approved > 0 && <span><i style="background:var(--ok)" /><b>{c.approved}</b> approved</span>}
+              {c.reviewed - c.approved > 0 && <span><i style="background:#7d838c" /><b>{c.reviewed - c.approved}</b> reviewed only</span>}
+              {c.stale > 0 && <span><i style="background:#f08c00" /><b>{c.stale}</b> changed since</span>}
+              {c.partial > 0 && <span><i style="background:#f08c00" /><b>{c.partial}</b> part checked</span>}
+              {c.blocked > 0 && <span><i style="background:var(--bad)" /><b>{c.blocked}</b> blocked</span>}
               {c.excluded > 0 && <span><i style="border:1px dashed var(--faint)" /><b>{c.excluded}</b> out of scope</span>}
             </div>
-            <div class="acts">
-              <button class="sm" onClick={() => setEditing(true)}><Icon name="target" size={14} />New goal</button>
-              <button class="sm" onClick={() => window.open(API + '/export', '_blank', 'noopener')}><Icon name="download" size={14} />Export</button>
-            </div>
+            <button class="goalline" onClick={() => setEditing(true)} data-tip={view.session ? 'Change the goal' : undefined}>
+              <Icon name="target" size={14} />
+              {view.session ? <span><b>{view.session.goal}</b>{view.session.scope ? ` · ${view.session.scope} only` : ''}{sized ? ' · desktop and phone' : ''}</span> : <span>Set a goal or narrow to one section</span>}
+            </button>
           </>
         )}
       </div>
@@ -429,19 +446,21 @@ function Pages({ view, route, go, close, act, needs }: { view: View; route: stri
         </div>
       </div>
       <div class="scroll">
-        {groups.map((g) => {
+        {lone.length > 0 && <section>{lone.map((p) => row(p, p.route))}</section>}
+        {folders.map((g) => {
           const rows = list.filter((p) => p.group === g);
           if (!rows.length) return null;
-          return <section>
-            <div class="group"><span>{g}</span><span>{rows.filter((p) => !needs(p) && p.status !== 'blocked').length}/{rows.length}</span></div>
-            {rows.map((p) => <button class={'row' + (p.route === route ? ' cur' : '')} aria-current={p.route === route ? 'page' : undefined} onClick={() => go(p)} title={`${stateOf(p)}${p.file ? '\n' + p.file : ''}`}>
-              <span class={'dot ' + dotOf(p)} />
-              <span class="r">{p.route}</span>
-              {p.toVerify ? <span class="n hot">{p.toVerify} to check</span> : open(p).length ? <span class="n">{open(p).length} state{open(p).length === 1 ? '' : 's'}</span> : p.openComments ? <span class="n">{p.openComments} open</span> : p.dynamic && !p.example ? <span class="n">no example</span> : null}
-              {sized && <span class="sz" aria-label={`Checked at: ${p.sizes.join(', ') || 'no width yet'}`}>
-                <span class={p.sizes.includes('desktop') ? 'got' : ''}><Icon name="desktop" size={13} /></span><span class={p.sizes.includes('phone') ? 'got' : ''}><Icon name="phone" size={13} /></span>
-              </span>}
-            </button>)}
+          const isOpen = narrowed || (folds[g] ?? saved('fold:' + g, view.pages.length <= 20 || here === g));
+          const done = rows.filter((p) => !needs(p) && p.status !== 'blocked').length;
+          const notes = rows.reduce((n, p) => n + p.openComments + p.toVerify, 0);
+          return <section class="folder">
+            <button class={'fold' + (here === g ? ' here' : '')} aria-expanded={isOpen} onClick={() => { save('fold:' + g, !isOpen); setFolds((f) => ({ ...f, [g]: !isOpen })); }}>
+              <span class={'tw' + (isOpen ? ' open' : '')}><Icon name="chevron" size={14} /></span>
+              <span class="name">{g}</span>
+              {!isOpen && notes > 0 && <span class="n">{notes} comment{notes === 1 ? '' : 's'}</span>}
+              <span class={'prog' + (done === rows.length ? ' all' : '')}>{done}/{rows.length}</span>
+            </button>
+            {isOpen && rows.map((p) => row(p, p.route.startsWith('/' + g + '/') ? p.route.slice(g.length + 1) : p.route, true))}
           </section>;
         })}
         {!list.length && <div class="empty"><span class="badge"><Icon name="search" size={18} /></span><b>No pages here</b><span>Nothing matches this filter{q ? ' and search' : ''}.</span></div>}
